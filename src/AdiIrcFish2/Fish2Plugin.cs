@@ -1,0 +1,301 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using AdiIRCAPIv2.Arguments.Aliasing;
+using AdiIRCAPIv2.Interfaces;
+using Fish2;
+
+namespace AdiIrcFish2;
+
+/// <summary>
+/// Fish² for AdiIRC: talks Fish² (cpIRC's authenticated, forward-secret successor to FiSH) with cpIRC users and
+/// other Fish² clients. Works next to FiSH 10: its own lines carry FiSH's plain prefix where FiSH 10 would
+/// otherwise encrypt them again.
+/// </summary>
+public class Fish2Plugin : IPlugin
+{
+    public string PluginName => "Fish²";
+    public string PluginDescription => "Fish² end-to-end encryption (authenticated, forward secret) next to FiSH 10";
+    public string PluginAuthor => "Taoism";
+    public string PluginVersion => "0.1.0";
+    public string PluginEmail => "";
+
+    private IPluginHost _host = null!;
+    private ProtectedStore _store = null!;
+    private BlowIniView _blowIni = null!;
+    private readonly Dictionary<IServer, Engine> _engines = new();
+    private readonly object _lock = new();
+    private bool _debug;
+
+    /// <summary>
+    /// Sends and window output run here, in order, after the data event has returned. Calling AdiIRC back from
+    /// inside its data events deadlocks: it moves the send to its UI thread and waits, while that thread waits for
+    /// the event to finish.
+    /// </summary>
+    private readonly System.Collections.Concurrent.BlockingCollection<Action> _outbox = new();
+
+    internal void Later(Action action)
+    {
+        if (!_outbox.IsAddingCompleted)
+            _outbox.Add(action);
+    }
+
+    private void Work()
+    {
+        foreach (var action in _outbox.GetConsumingEnumerable())
+        {
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                Log("error (outbox): " + ex.Message);
+            }
+        }
+    }
+
+    public void Initialize(IPluginHost pluginHost)
+    {
+        _host = pluginHost;
+        _store = new ProtectedStore(Path.Combine(_host.ConfigFolder, "fish2.dat"));
+        _blowIni = new BlowIniView(BlowIniView.Find(_host.ConfigFolder, _host.ProgramFolder));
+        _debug = File.Exists(Path.Combine(_host.ConfigFolder, "fish2-debug"));
+        new System.Threading.Thread(Work) { IsBackground = true, Name = "Fish² outbox" }.Start();
+        _host.OnStringDataReceived += OnReceived;
+        _host.OnStringDataSent += OnSent;
+        _host.HookCommand("fsq", OnCommand);
+        Log($"loaded {PluginVersion}; blow.ini: {_blowIni.Path ?? "not found"}");
+    }
+
+    /// <summary>fish2.log in AdiIRC's settings folder: start-up and errors; with a "fish2-debug" file also Fish² lines.</summary>
+    internal void Log(string text)
+    {
+        try
+        {
+            File.AppendAllText(Path.Combine(_host.ConfigFolder, "fish2.log"), $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {text}{Environment.NewLine}");
+        }
+        catch (IOException)
+        {
+            // logging must never break chatting
+        }
+    }
+
+    public void Dispose()
+    {
+        _host.OnStringDataReceived -= OnReceived;
+        _host.OnStringDataSent -= OnSent;
+        _host.UnHookCommand("fsq");
+        _outbox.CompleteAdding();
+    }
+
+    private Engine EngineFor(IServer server)
+    {
+        lock (_lock)
+        {
+            if (!_engines.TryGetValue(server, out var e))
+            {
+                _engines[server] = e = new Engine(new Host(this, server), _store);
+                if (_store.Get("mark") == "off")
+                    e.Mark = "";
+            }
+            return e;
+        }
+    }
+
+    private static (string Line, string Ending) SplitEnding(string data)
+    {
+        int end = data.Length;
+        while (end > 0 && (data[end - 1] == '\r' || data[end - 1] == '\n'))
+            end--;
+        return (data.Substring(0, end), data.Substring(end));
+    }
+
+    private void OnReceived(AdiIRCAPIv2.Arguments.Connection.StringDataReceivedArgs e)
+    {
+        try
+        {
+            var (line, ending) = SplitEnding(e.Data);
+            string? result;
+            lock (_lock)
+                result = EngineFor(e.Server).Incoming(line);
+            if (_debug && (line.Contains("FSQ") || result != line))
+                Log($"in  {Cut(line)} -> {(result == null ? "(hidden)" : Cut(result))}");
+            // only touch Data when the line changes: AdiIRC treats an assigned line differently
+            if (result == null)
+                e.Data = ""; // a hidden line (handshake notice)
+            else if (!ReferenceEquals(result, line) && result != line)
+                e.Data = result + ending;
+        }
+        catch (Exception ex)
+        {
+            Report("incoming", ex);
+        }
+    }
+
+    private void OnSent(AdiIRCAPIv2.Arguments.Connection.StringDataSentArgs e)
+    {
+        try
+        {
+            var (line, ending) = SplitEnding(e.Data);
+            string result;
+            lock (_lock)
+                result = EngineFor(e.Server).Outgoing(line);
+            if (_debug && (line.Contains("FSQ") || result != line))
+                Log($"out {Cut(line)} -> {Cut(result)}");
+            if (!ReferenceEquals(result, line) && result != line)
+                e.Data = result + ending;
+        }
+        catch (Exception ex)
+        {
+            Report("outgoing", ex);
+        }
+    }
+
+    private static string Cut(string s) => s.Length > 120 ? s.Substring(0, 120) + "…" : s;
+
+    private void Report(string where, Exception ex)
+    {
+        Log($"error ({where}): {ex}");
+        try
+        {
+            _host.ActiveIWindow?.OutputText($"\u000304Fish² plugin error ({where}): {ex.Message}");
+        }
+        catch (Exception)
+        {
+            // nothing more to do
+        }
+    }
+
+    /// <summary>The window for a nick or channel on a server, else that server's window, else the active one.</summary>
+    internal IWindow? WindowFor(IServer server, string target)
+    {
+        IWindow? serverWindow = null;
+        foreach (var o in _host.GetWindows)
+        {
+            if (o is not IWindow w || w.Server != server)
+                continue;
+            if (string.Equals(w.Name, target, StringComparison.OrdinalIgnoreCase))
+                return w;
+            if (serverWindow == null && w.Name != null && !w.Name.StartsWith("#", StringComparison.Ordinal) && w.Name.Equals(server.Network, StringComparison.OrdinalIgnoreCase))
+                serverWindow = w;
+        }
+        return serverWindow ?? _host.ActiveIWindow;
+    }
+
+    private void OnCommand(RegisteredCommandArgs args)
+    {
+        var window = args.Window;
+        var server = window?.Server;
+        void Say(string text) => window?.OutputText("\u000303Fish²\u000f " + text);
+        if (server == null)
+        {
+            Say("use /fsq in a server, channel or query window.");
+            return;
+        }
+        var parts = (args.Command ?? "").Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries).Skip(1).ToArray();
+        string sub = parts.Length > 0 ? parts[0].ToLowerInvariant() : "help";
+        string? arg = parts.Length > 1 ? parts[1] : window?.Name;
+        Engine engine;
+        lock (_lock)
+            engine = EngineFor(server);
+        lock (_lock)
+        {
+            switch (sub)
+            {
+                case "start":
+                    if (arg == null || arg.StartsWith("#", StringComparison.Ordinal))
+                    {
+                        Say("/fsq start <nick>");
+                        return;
+                    }
+                    engine.Offer(arg, force: true);
+                    engine.Start(arg);
+                    Say($"setting up a Fish² session with {arg}…");
+                    return;
+                case "trust":
+                    Say(arg != null && engine.TrustNewIdentity(arg) ? $"{arg}'s new identity is trusted." : $"no changed identity waiting for {arg}.");
+                    return;
+                case "safety":
+                    if (arg != null && engine.SafetyNumber(arg) is { } sn)
+                        Say($"safety number with {arg}: {sn}  —  emoji: {string.Join(", ", engine.SafetyEmoji(arg)!)}{(engine.IsVerified(arg) ? "  (verified)" : "")}");
+                    else
+                        Say($"no Fish² identity known for {arg} yet.");
+                    return;
+                case "verify":
+                case "unverify":
+                    if (arg == null || engine.SafetyNumber(arg) == null)
+                    {
+                        Say($"no Fish² identity known for {arg} yet.");
+                        return;
+                    }
+                    engine.SetVerified(arg, sub == "verify");
+                    Say(sub == "verify" ? $"{arg} is marked verified (you compared the safety number)." : $"{arg} is no longer marked verified.");
+                    return;
+                case "key":
+                    {
+                        var chan = parts.Length > 1 ? parts[1] : window?.Name;
+                        if (chan == null || !chan.StartsWith("#", StringComparison.Ordinal))
+                        {
+                            Say("/fsq key <#channel> [fsq:key | -del]");
+                            return;
+                        }
+                        if (parts.Length > 2)
+                        {
+                            engine.SetChannelKey(chan, parts[2] == "-del" ? null : string.Join(" ", parts.Skip(2)));
+                            Say(parts[2] == "-del" ? $"Fish² key for {chan} removed." : $"Fish² key for {chan} set; messages there are now encrypted with it.");
+                        }
+                        else
+                        {
+                            Say(engine.ChannelKey(chan) is { } k ? $"key for {chan}: fsq:{k}" : $"no Fish² key for {chan}.");
+                        }
+                        return;
+                    }
+                case "newkey":
+                    {
+                        var chan = parts.Length > 1 ? parts[1] : window?.Name;
+                        if (chan == null || !chan.StartsWith("#", StringComparison.Ordinal))
+                        {
+                            Say("/fsq newkey <#channel>");
+                            return;
+                        }
+                        var key = Channel.NewKeyText();
+                        engine.SetChannelKey(chan, key);
+                        Say($"new random key for {chan}: fsq:{key}  — give it to the others over a Fish² query.");
+                        return;
+                    }
+                case "mark":
+                    {
+                        bool off = parts.Length > 1 && parts[1].Equals("off", StringComparison.OrdinalIgnoreCase);
+                        _store.Set("mark", off ? "off" : null);
+                        foreach (var en in _engines.Values)
+                            en.Mark = off ? "" : " \u000303²\u000f";
+                        Say(off ? "decrypted lines are no longer marked." : "decrypted lines end with a green ².");
+                        return;
+                    }
+                case "status":
+                    Say($"your fingerprint: {Identity.Fingerprint(engine.Identity.PublicKey)}; FiSH blow.ini: {_blowIni.Path ?? "not found"}.");
+                    if (arg != null && !arg.StartsWith("#", StringComparison.Ordinal))
+                        Say(engine.ActiveSession(arg) != null ? $"session with {arg}: active{(engine.IsVerified(arg) ? ", verified" : "")}." : $"no session with {arg}.");
+                    return;
+                default:
+                    Say("/fsq start <nick> · /fsq safety <nick> · /fsq verify <nick> · /fsq trust <nick> · /fsq key <#chan> [fsq:key|-del] · /fsq newkey <#chan> · /fsq mark on|off · /fsq status [nick]");
+                    return;
+            }
+        }
+    }
+
+    /// <summary>The engine's view of one server connection.</summary>
+    private sealed class Host(Fish2Plugin plugin, IServer server) : IEngineHost
+    {
+        public string Network => string.IsNullOrEmpty(server.Network) ? server.Host : server.Network;
+        public string MyNick => server.Nick;
+        public bool IsChannel(string target) => target.Length > 0 && (server.ChannelPrefix ?? "#&").IndexOf(target[0]) >= 0;
+        // never from inside AdiIRC's data events: see the outbox
+        public void SendRaw(string line) => plugin.Later(() => server.SendRaw(line));
+        public void Info(string target, string text) => plugin.Later(() => plugin.WindowFor(server, target)?.OutputText("\u000303Fish²\u000f " + text));
+        public bool FishWouldEncrypt(string command, string target) => plugin._blowIni.WouldEncrypt(Network, command, target);
+        public string PlainPrefix => plugin._blowIni.PlainPrefix;
+    }
+}

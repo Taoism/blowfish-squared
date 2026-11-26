@@ -1,2 +1,9 @@
 <Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Fish2.Core/Fish2.Core.csproj" />
+    <Project Path="src/AdiIrcFish2/AdiIrcFish2.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Fish2.Tests/Fish2.Tests.csproj" />
+  </Folder>
 </Solution>

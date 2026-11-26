@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <AssemblyName>Fish2</AssemblyName>
+    <RootNamespace>AdiIrcFish2</RootNamespace>
+    <Nullable>enable</Nullable>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <!-- AdiIRC loads the plugin and BouncyCastle from its Plugins folder -->
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Fish2.Core\Fish2.Core.csproj" />
+    <Reference Include="AdiIRCAPIv2">
+      <HintPath>..\..\ref\AdiIRCAPIv2.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="System.Security" />
+  </ItemGroup>
+</Project>
