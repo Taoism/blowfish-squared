@@ -7,7 +7,7 @@ namespace Fish2;
 /// <summary>
 /// Same guarantees as cpIRC (docs/FishSquared.md):
 /// <list type="bullet">
-/// <item>No silent downgrade: lines to a contact whose identity is pinned wait for the Fish² session instead of
+/// <item>No silent downgrade: lines to a contact whose identity is pinned wait for the Blowfish² session instead of
 /// going out through FiSH 10 or in plain text; only /fsq fallback lets them out without it.</item>
 /// <item>Live emoji comparison with a commitment (sas1/sas2/sas3 control messages).</item>
 /// <item>Missing lines: skipped counters and split messages whose next part never comes are reported.</item>
@@ -17,7 +17,8 @@ namespace Fish2;
 public sealed partial class Engine
 {
     public static TimeSpan MissingAfter { get; set; } = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan HoldTimeout = HandshakeTimeout + TimeSpan.FromSeconds(5);
+    /// <summary>The handshake timeout (60 s) plus a little; a literal, as static fields in other partial files may not be set yet.</summary>
+    private static readonly TimeSpan HoldTimeout = TimeSpan.FromSeconds(65);
     private static readonly TimeSpan EmojiTimeout = TimeSpan.FromSeconds(90);
     private const int MaxHeld = 50;
 
@@ -44,7 +45,7 @@ public sealed partial class Engine
 
     // ---------------- held lines ----------------
 
-    /// <summary>A line to this nick must not go out without Fish²: their identity is pinned and no fallback was allowed.</summary>
+    /// <summary>A line to this nick must not go out without Blowfish²: their identity is pinned and no fallback was allowed.</summary>
     public bool MustWaitForSession(string nick) => !_h.IsChannel(nick) && !_fallback.Contains(Fold(nick)) && Pin(nick) != null;
 
     public int HeldCount(string nick) => _held.TryGetValue(Fold(nick), out var h) ? h.Lines.Count : 0;
@@ -56,7 +57,7 @@ public sealed partial class Engine
             _held[f] = held = new HeldLines();
         if (held.Lines.Count >= MaxHeld)
         {
-            _h.Info(nick, $"Not sent: too many lines already wait for the Fish² session with {nick}.");
+            _h.Info(nick, $"Not sent: too many lines already wait for the Blowfish² session with {nick}.");
             return;
         }
         held.Lines.Add(raw);
@@ -64,7 +65,7 @@ public sealed partial class Engine
         {
             held.Since = DateTime.UtcNow;
             held.Warned = false;
-            _h.Info(nick, $"Waiting for the Fish² session with {nick} to come back; your message goes out as soon as it is up.");
+            _h.Info(nick, $"Waiting for the Blowfish² session with {nick} to come back; your message goes out as soon as it is up.");
         }
         EnsureSession(nick);
     }
@@ -72,7 +73,7 @@ public sealed partial class Engine
     private void SendHeld(string nick)
     {
         var f = Fold(nick);
-        _fallback.Remove(f); // Fish² is back: no more fallback without asking again
+        _fallback.Remove(f); // Blowfish² is back: no more fallback without asking again
         if (!_held.TryGetValue(f, out var held))
             return;
         _held.Remove(f);
@@ -80,7 +81,7 @@ public sealed partial class Engine
             _h.SendRaw(raw); // comes back through Outgoing, now with the session
     }
 
-    /// <summary>/fsq fallback: send the waiting lines without Fish² (FiSH 10 or plain), allowed until a session is up again.</summary>
+    /// <summary>/fsq fallback: send the waiting lines without Blowfish² (FiSH 10 or plain), allowed until a session is up again.</summary>
     public int AllowFallback(string nick)
     {
         var f = Fold(nick);
@@ -131,9 +132,9 @@ public sealed partial class Engine
             var nick = IrcLine.Parse(kv.Value.Lines[0]).Param(0);
             int n = kv.Value.Lines.Count;
             var why = HasPendingIdentity(nick) ? $"{nick}'s identity changed (/fsq trust {nick} after checking it)"
-                : $"{nick} did not answer (offline, or their client no longer has Fish²)";
-            _h.Info(nick, $"No Fish² session with {nick}: {why}. {n} line{(n == 1 ? " was" : "s were")} not sent. " +
-                $"/fsq fallback {nick} sends {(n == 1 ? "it" : "them")} through FiSH or in plain text (and allows that until Fish² is back); /fsq discard {nick} drops {(n == 1 ? "it" : "them")}.");
+                : $"{nick} did not answer (offline, or their client no longer has Blowfish²)";
+            _h.Info(nick, $"No Blowfish² session with {nick}: {why}. {n} line{(n == 1 ? " was" : "s were")} not sent. " +
+                $"/fsq fallback {nick} sends {(n == 1 ? "it" : "them")} through FiSH or in plain text (and allows that until Blowfish² is back); /fsq discard {nick} drops {(n == 1 ? "it" : "them")}.");
         }
         foreach (var kv in _sas.Where(kv => now - kv.Value.Started > EmojiTimeout).ToList())
         {
@@ -145,7 +146,7 @@ public sealed partial class Engine
         {
             int lost = kv.Value.Sum(s => s.Gaps.TakeOverdue(now, MissingAfter));
             if (lost > 0)
-                _h.Info(kv.Key, $"{lost} Fish² message{(lost == 1 ? "" : "s")} from {kv.Key} did not arrive (lost or held back on the way).");
+                _h.Info(kv.Key, $"{lost} Blowfish² message{(lost == 1 ? "" : "s")} from {kv.Key} did not arrive (lost or held back on the way).");
         }
         foreach (var kv in _parts.Where(kv => now - kv.Value.Since >= MissingAfter).ToList())
         {

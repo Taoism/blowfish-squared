@@ -38,7 +38,7 @@ public readonly struct Plain
 }
 
 /// <summary>
-/// One Fish² conversation after the handshake: a hash chain per direction, a fresh key per message (forward
+/// One Blowfish² conversation after the handshake: a hash chain per direction, a fresh key per message (forward
 /// secrecy), counters against replays, up to 500 skipped keys. Wire: "+FSQ " base64(header || ct || tag),
 /// header = 0x01 'Q' sid[0..4] counter:4.
 /// </summary>
@@ -194,7 +194,7 @@ public sealed class Session
 }
 
 /// <summary>
-/// The classic Fish² handshake (signed ephemeral ECDH): FSQ_INIT, FSQ_RESP, FSQ_FIN. ML-KEM pieces (FSQ_PQ,
+/// The classic Blowfish² handshake (signed ephemeral ECDH): FSQ_INIT, FSQ_RESP, FSQ_FIN. ML-KEM pieces (FSQ_PQ,
 /// "pq=n") from the other side are ignored, which the protocol allows: the answer is then classic.
 /// </summary>
 public sealed class Handshake
@@ -293,7 +293,7 @@ public sealed class Handshake
 }
 
 /// <summary>
-/// Fish² channels with a shared "fsq:" key: AES-256-GCM over the channel name, the sender's nick and a per-sender
+/// Blowfish² channels with a shared "fsq:" key: AES-256-GCM over the channel name, the sender's nick and a per-sender
 /// counter. Wire: "+FSQ " base64(0x01 'C' counter:8 nonce:12 || ct || tag).
 /// </summary>
 public static class Channel

@@ -12,7 +12,7 @@ using Org.BouncyCastle.Crypto.Parameters;
 namespace Fish2;
 
 /// <summary>
-/// Fish² building blocks (docs: cpIRC docs/FishSquared.md): HKDF-SHA256, AES-256-GCM, PBKDF2-SHA256, padding.
+/// Blowfish² building blocks (docs: cpIRC docs/FishSquared.md): HKDF-SHA256, AES-256-GCM, PBKDF2-SHA256, padding.
 /// Written for .NET Standard 2.0 so it runs inside AdiIRC (.NET Framework); AES-GCM and PBKDF2-SHA256 come from
 /// BouncyCastle because .NET Framework has neither.
 /// </summary>

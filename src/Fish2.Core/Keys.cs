@@ -58,7 +58,7 @@ internal static class P256
 
 internal sealed record AsymmetricCipherKeyPairGenerated(ECPrivateKeyParameters Private, ECPublicKeyParameters Public);
 
-/// <summary>A user's long-term Fish² identity: an ECDSA P-256 key pair.</summary>
+/// <summary>A user's long-term Blowfish² identity: an ECDSA P-256 key pair.</summary>
 public sealed class Identity
 {
     private readonly ECPrivateKeyParameters _private;

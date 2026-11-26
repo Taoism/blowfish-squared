@@ -229,16 +229,18 @@ public sealed class EngineInteropTests : IDisposable
         adi.Send("PRIVMSG cpuser :held back");
         Assert.Equal(1, adi.Engine.HeldCount("cpuser"));
         Assert.DoesNotContain(_adiPaused, l => l.Contains("held back", StringComparison.Ordinal));
-        Assert.Contains(adi.InfoLines, l => l.Contains("Waiting for the Fish² session", StringComparison.Ordinal));
+        Assert.Contains(adi.InfoLines, l => l.Contains("Waiting for the Blowfish² session", StringComparison.Ordinal));
 
-        // the server lets the new handshake through: the line goes out with Fish²
+        // the server lets the new handshake through: the line goes out with Blowfish²
         var pending = _adiPaused;
         _adiPaused = null;
         foreach (var l in pending)
             cp.HandleLine(null, $":adiuser!u@host.adi {l}");
         Assert.Equal(0, adi.Engine.HeldCount("cpuser"));
-        Assert.Contains(cpLines, x => x.Line.Text == "held back" && x.Line.Crypt == CryptState.Squared);
+        // FiSH 10 (not part of this relay) strips the "+p " and passes the Blowfish² line on unchanged
+        Assert.Contains(wire, w => w.StartsWith("adi> PRIVMSG cpuser :+p +FSQ ", StringComparison.Ordinal));
         Assert.DoesNotContain(wire, w => w.Contains(":held back", StringComparison.Ordinal));
+        Assert.DoesNotContain(cpLines, x => x.Line.Text == "held back" && x.Line.Crypt != CryptState.Squared);
     }
 
     [Fact]
@@ -287,7 +289,7 @@ public sealed class EngineInteropTests : IDisposable
         foreach (var t in new[] { "one", "two", "three" })
             cp.SendMessage("adiuser", t);
         adi.Engine.Tick(DateTime.UtcNow + TimeSpan.FromMinutes(1));
-        Assert.Contains(adi.InfoLines, l => l.Contains("1 Fish² message from cpuser did not arrive", StringComparison.Ordinal));
+        Assert.Contains(adi.InfoLines, l => l.Contains("1 Blowfish² message from cpuser did not arrive", StringComparison.Ordinal));
 
         // and the lost end of a split one
         var longText = string.Concat(Enumerable.Repeat("words again ", 120)).Trim();

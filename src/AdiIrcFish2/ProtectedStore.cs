@@ -13,7 +13,7 @@ namespace AdiIrcFish2;
 /// </summary>
 internal sealed class ProtectedStore : IEngineStore
 {
-    private static readonly byte[] Entropy = Encoding.UTF8.GetBytes("AdiIRC Fish² store v1");
+    private static readonly byte[] Entropy = Encoding.UTF8.GetBytes("AdiIRC Blowfish² store v1");
     private readonly string _path;
     private readonly Dictionary<string, string> _values = new(StringComparer.Ordinal);
     private readonly object _lock = new();

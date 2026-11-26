@@ -4,6 +4,6 @@
     <Nullable>enable</Nullable>
     <Version>0.1.0</Version>
     <Authors>Taoism</Authors>
-    <Product>Fish² for AdiIRC</Product>
+    <Product>Blowfish² for AdiIRC</Product>
   </PropertyGroup>
 </Project>

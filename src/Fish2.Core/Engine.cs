@@ -16,7 +16,7 @@ public interface IEngineHost
     /// <summary>A status line for the user in the window of <paramref name="target"/> (a nick or channel).</summary>
     void Info(string target, string text);
     /// <summary>
-    /// True when FiSH 10 (hooked below the client) would encrypt this line, so a Fish² line must carry FiSH's
+    /// True when FiSH 10 (hooked below the client) would encrypt this line, so a Blowfish² line must carry FiSH's
     /// plain prefix to go out unchanged.
     /// </summary>
     bool FishWouldEncrypt(string command, string target);
@@ -32,7 +32,7 @@ public interface IEngineStore
 }
 
 /// <summary>
-/// Fish² at the level of raw IRC lines: decrypts incoming "+FSQ" lines and answers handshakes; encrypts outgoing
+/// Blowfish² at the level of raw IRC lines: decrypts incoming "+FSQ" lines and answers handshakes; encrypts outgoing
 /// messages to nicks with a session and to channels with an "fsq:" key. Same rules as cpIRC (docs/FishSquared.md),
 /// without group channels and ML-KEM (classic handshakes, which the protocol allows).
 /// </summary>
@@ -42,7 +42,7 @@ public sealed partial class Engine
     private static readonly TimeSpan HelloInterval = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan ChannelWindow = TimeSpan.FromHours(1);
 
-    /// <summary>Put after decrypted text, so Fish² lines are recognisable (green superscript two); after, not before, so scripts still see the first word. Empty = no mark.</summary>
+    /// <summary>Put after decrypted text, so Blowfish² lines are recognisable (green superscript two); after, not before, so scripts still see the first word. Empty = no mark.</summary>
     public string Mark { get; set; } = " \u000303²\u000f";
 
     private readonly IEngineHost _h;
@@ -121,7 +121,7 @@ public sealed partial class Engine
         _pendingIdentity.Remove(Fold(nick));
         _store.Set(Key("pin", nick), Fsq.B64(id));
         _store.Set(Key("verified", nick), null);
-        _h.Info(nick, $"New Fish² identity for {nick} trusted. Safety number: {SafetyNumber(nick)} (not verified).");
+        _h.Info(nick, $"New Blowfish² identity for {nick} trusted. Safety number: {SafetyNumber(nick)} (not verified).");
         Start(nick);
         return true;
     }
@@ -148,7 +148,7 @@ public sealed partial class Engine
 
     private bool Initiates(string nick) => string.CompareOrdinal(Fold(_h.MyNick), Fold(nick)) < 0;
 
-    /// <summary>Announces Fish² support (a CTCP reply, so clients without Fish² do not answer it).</summary>
+    /// <summary>Announces Blowfish² support (a CTCP reply, so clients without Blowfish² do not answer it).</summary>
     public void Offer(string nick, bool force = false)
     {
         if (_h.IsChannel(nick))
@@ -165,7 +165,7 @@ public sealed partial class Engine
     {
         if (HasPendingIdentity(nick))
         {
-            _h.Info(nick, $"{nick}'s Fish² identity changed and is not trusted yet: /fsq trust {nick} (after checking with them).");
+            _h.Info(nick, $"{nick}'s Blowfish² identity changed and is not trusted yet: /fsq trust {nick} (after checking with them).");
             return;
         }
         if (HandshakeInProgress(nick))
@@ -198,7 +198,7 @@ public sealed partial class Engine
                     var hs = Handshake.Respond(Identity, parts, out var resp);
                     if (hs == null)
                     {
-                        _h.Info(nick, $"Received a broken Fish² handshake from {nick}; ignored.");
+                        _h.Info(nick, $"Received a broken Blowfish² handshake from {nick}; ignored.");
                         return;
                     }
                     _handshakes[f] = hs;
@@ -216,7 +216,7 @@ public sealed partial class Engine
                     var session = hs.Complete(parts, out var fin);
                     if (session == null)
                     {
-                        _h.Info(nick, $"The Fish² answer from {nick} did not verify; no session. Someone may be interfering.");
+                        _h.Info(nick, $"The Blowfish² answer from {nick} did not verify; no session. Someone may be interfering.");
                         return;
                     }
                     _h.SendRaw($"NOTICE {nick} :{fin}");
@@ -231,7 +231,7 @@ public sealed partial class Engine
                     var session = hs.Finish(parts);
                     if (session == null)
                     {
-                        _h.Info(nick, $"The Fish² handshake with {nick} did not verify; no session.");
+                        _h.Info(nick, $"The Blowfish² handshake with {nick} did not verify; no session.");
                         return;
                     }
                     Activate(nick, session);
@@ -256,8 +256,8 @@ public sealed partial class Engine
         if (HasPendingIdentity(nick))
             return false;
         _pendingIdentity[Fold(nick)] = identity;
-        _h.Info(nick, $"{nick}'s Fish² IDENTITY CHANGED. That happens when they reinstall or use another computer, or when someone else uses their nick. " +
-            $"Fish² with {nick} is paused. Check the new safety number {Identity.SafetyNumber(Identity.PublicKey, identity)} with them another way, then /fsq trust {nick}.");
+        _h.Info(nick, $"{nick}'s Blowfish² IDENTITY CHANGED. That happens when they reinstall or use another computer, or when someone else uses their nick. " +
+            $"Blowfish² with {nick} is paused. Check the new safety number {Identity.SafetyNumber(Identity.PublicKey, identity)} with them another way, then /fsq trust {nick}.");
         return false;
     }
 
@@ -281,8 +281,8 @@ public sealed partial class Engine
             return;
         var sn = SafetyNumber(nick);
         _h.Info(nick, firstEver
-            ? $"Fish² session with {nick} established (authenticated, forward secret). New contact; safety number: {sn}. Compare it with {nick} another way, then /fsq verify {nick}."
-            : $"Fish² session with {nick} established{(IsVerified(nick) ? " (safety number verified)" : $". Safety number: {sn} (not verified)")}.");
+            ? $"Blowfish² session with {nick} established (authenticated, forward secret). New contact; safety number: {sn}. Compare it with {nick} another way, then /fsq verify {nick}."
+            : $"Blowfish² session with {nick} established{(IsVerified(nick) ? " (safety number verified)" : $". Safety number: {sn} (not verified)")}.");
     }
 
     private void Drop(string nick)
@@ -366,7 +366,7 @@ public sealed partial class Engine
             return null;
         }
         if (notice && (text.StartsWith("DH1080_INIT", StringComparison.Ordinal) || text.StartsWith("DH1080_FINISH", StringComparison.Ordinal)))
-            Offer(from); // FiSH key exchange with someone: tell them we can do Fish² as well
+            Offer(from); // FiSH key exchange with someone: tell them we can do Blowfish² as well
         if (!text.StartsWith(Fsq.Prefix, StringComparison.Ordinal))
             return raw;
 
@@ -388,11 +388,11 @@ public sealed partial class Engine
     {
         var raw = Fsq.FromB64(body);
         if (raw == null)
-            return (Failed(body, "not valid Fish²"), false, false);
+            return (Failed(body, "not valid Blowfish²"), false, false);
         if (channel != null)
         {
             if (raw.Length >= 2 && raw[1] == (byte)'G')
-                return (Failed(body, "Fish² group channels are not supported by this plugin yet"), false, false);
+                return (Failed(body, "Blowfish² group channels are not supported by this plugin yet"), false, false);
             if (ChannelKey(channel) is not { } keyText)
                 return (Failed(body, "no fsq: key for this channel (/fsq key " + channel + " fsq:...)"), false, false);
             var cp = Channel.Decrypt(Channel.DeriveKey(keyText, channel), channel, from, raw, out var counter);
@@ -416,7 +416,7 @@ public sealed partial class Engine
             return (cp.Text + Mark, cp.IsAction, false);
         }
         if (!Session.TryReadShortId(raw, out var sid))
-            return (Failed(body, "not a Fish² query message"), false, false);
+            return (Failed(body, "not a Blowfish² query message"), false, false);
         var f = Fold(from);
         var session = _sessions.TryGetValue(f, out var list) ? list.FirstOrDefault(s => s.ShortId == sid) : null;
         if (session == null)
@@ -457,7 +457,7 @@ public sealed partial class Engine
         var parts = text.Split(new[] { ' ' }, 3);
         if (parts.Length == 3 && parts[0] == "rekey" && _h.IsChannel(parts[1]))
         {
-            _h.Info(parts[1], $"{from} sent a new key for {parts[1]} through Fish². To use it: /fsq key {parts[1]} {parts[2]}");
+            _h.Info(parts[1], $"{from} sent a new key for {parts[1]} through Blowfish². To use it: /fsq key {parts[1]} {parts[2]}");
         }
         else if (parts[0] is "gkey" or "gkeyreq")
         {
@@ -469,12 +469,12 @@ public sealed partial class Engine
         }
         else if (parts[0] == "dcc")
         {
-            _h.Info(from, $"{from} offered an encrypted DCC through Fish², which this plugin cannot do yet; ask them to turn it off (cpIRC: Settings › DCC).");
+            _h.Info(from, $"{from} offered an encrypted DCC through Blowfish², which this plugin cannot do yet; ask them to turn it off (cpIRC: Settings › DCC).");
         }
     }
 
     private static string Failed(string body, string why) =>
-        $"{(body.Length > 40 ? body.Substring(0, 40) + "…" : body)} \u000304[Fish²: {why}]\u000f";
+        $"{(body.Length > 40 ? body.Substring(0, 40) + "…" : body)} \u000304[Blowfish²: {why}]\u000f";
 
     private void Move(string oldNick, string newNick)
     {
@@ -519,7 +519,7 @@ public sealed partial class Engine
             return raw;
         var target = line.Param(0);
         var text = line.Trailing;
-        // our own Fish² lines (handshake, encrypted text) must pass FiSH 10 unchanged
+        // our own Blowfish² lines (handshake, encrypted text) must pass FiSH 10 unchanged
         if (text.StartsWith(Fsq.Prefix, StringComparison.Ordinal) || text.StartsWith("FSQ_", StringComparison.Ordinal))
             return WithPlainPrefix(line);
         if (text.StartsWith(_h.PlainPrefix, StringComparison.Ordinal) && _h.PlainPrefix.Length > 0)
@@ -527,7 +527,7 @@ public sealed partial class Engine
             if (_h.FishWouldEncrypt(line.Command, target))
                 return raw; // FiSH 10 strips it and sends the text plain
             line.Params[line.Params.Count - 1] = text.Substring(_h.PlainPrefix.Length);
-            return line.ToString(); // "+p text" means plain, also for Fish²
+            return line.ToString(); // "+p text" means plain, also for Blowfish²
         }
         bool action = text.StartsWith("\u0001ACTION ", StringComparison.Ordinal) && text.EndsWith("\u0001", StringComparison.Ordinal);
         if (text.StartsWith("\u0001", StringComparison.Ordinal) && !action)
@@ -558,7 +558,7 @@ public sealed partial class Engine
             // a contact whose identity we know never drops to FiSH 10 or plain text by itself
             if (HasPendingIdentity(target))
             {
-                _h.Info(target, $"Not sent: {target}'s Fish² identity changed. Check it with them, then /fsq trust {target}; or /fsq fallback {target} to send without Fish².");
+                _h.Info(target, $"Not sent: {target}'s Blowfish² identity changed. Check it with them, then /fsq trust {target}; or /fsq fallback {target} to send without Blowfish².");
                 return "";
             }
             Hold(target, raw);

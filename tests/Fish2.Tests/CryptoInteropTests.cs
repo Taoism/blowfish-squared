@@ -3,7 +3,7 @@ using Fish2;
 
 namespace Fish2.Tests;
 
-/// <summary>The plugin's Fish² against cpIRC's own implementation, in both directions.</summary>
+/// <summary>The plugin's Blowfish² against cpIRC's own implementation, in both directions.</summary>
 public class CryptoInteropTests
 {
     private static string[] P(string line) => line.Split(' ', StringSplitOptions.RemoveEmptyEntries);

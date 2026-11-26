@@ -51,8 +51,8 @@ public sealed class LiveAdiIrcTests : IDisposable
             await WaitAsync(() => s.IsConnected, lines);
             s.Squared.Offer(adi, force: true);
             await WaitAsync(() => s.Squared.ActiveSession(adi) != null, lines);
-            s.SendMessage(adi, "!echo through Fish² ✓");
-            await WaitAsync(() => lines.Any(x => x.L.Nick == adi && x.L.Text.StartsWith("adi-echo-query through Fish² ✓", StringComparison.Ordinal)), lines);
+            s.SendMessage(adi, "!echo through Blowfish² ✓");
+            await WaitAsync(() => lines.Any(x => x.L.Nick == adi && x.L.Text.StartsWith("adi-echo-query through Blowfish² ✓", StringComparison.Ordinal)), lines);
             var answer = lines.First(x => x.L.Nick == adi && x.L.Text.StartsWith("adi-echo-query", StringComparison.Ordinal)).L;
             Assert.Equal(CryptState.Squared, answer.Crypt);
         }
