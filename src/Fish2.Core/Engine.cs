@@ -36,7 +36,7 @@ public interface IEngineStore
 /// messages to nicks with a session and to channels with an "fsq:" key. Same rules as cpIRC (docs/FishSquared.md),
 /// without group channels and ML-KEM (classic handshakes, which the protocol allows).
 /// </summary>
-public sealed class Engine
+public sealed partial class Engine
 {
     private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan HelloInterval = TimeSpan.FromMinutes(1);
@@ -98,8 +98,6 @@ public sealed class Engine
 
     public string? SafetyNumber(string nick) => Pin(nick) is { } pin ? Identity.SafetyNumber(Identity.PublicKey, pin) : null;
 
-    public string[]? SafetyEmoji(string nick) => Pin(nick) is { } pin ? Identity.SafetyEmoji(Identity.PublicKey, pin) : null;
-
     public bool IsVerified(string nick) => SafetyNumber(nick) is { } sn && _store.Get(Key("verified", nick)) == sn;
 
     public void SetVerified(string nick, bool verified) => _store.Set(Key("verified", nick), verified ? SafetyNumber(nick) : null);
@@ -130,8 +128,20 @@ public sealed class Engine
 
     // ---------------- sessions ----------------
 
+    /// <summary>The session to send with (none while the latest one is retired by an FSQ_RESET).</summary>
     public Session? ActiveSession(string nick) =>
-        _sessions.TryGetValue(Fold(nick), out var list) && list.Count > 0 ? list[0] : null;
+        _sessions.TryGetValue(Fold(nick), out var list) && list.Count > 0 && !list[0].Retired ? list[0] : null;
+
+    /// <summary>Gets a session going: starts the handshake if we are the side that starts, else asks them to.</summary>
+    public void EnsureSession(string nick)
+    {
+        if (ActiveSession(nick) != null || HandshakeInProgress(nick) || HasPendingIdentity(nick))
+            return;
+        if (Initiates(nick))
+            Start(nick);
+        else
+            Offer(nick, force: true);
+    }
 
     private bool HandshakeInProgress(string nick) =>
         _handshakes.TryGetValue(Fold(nick), out var hs) && DateTime.UtcNow - hs.Started < HandshakeTimeout;
@@ -228,11 +238,11 @@ public sealed class Engine
                     return;
                 }
             case "FSQ_RESET":
-                Drop(nick);
-                if (Initiates(nick))
-                    Start(nick);
-                else
-                    Offer(nick, force: true);
+                // not authenticated: only retire the session (it still reads; nothing more is sent with it) and
+                // run a new signed handshake, so a forged reset never leads to FiSH or plain text
+                if (_sessions.TryGetValue(f, out var current) && current.Count > 0)
+                    current[0].Retired = true;
+                EnsureSession(nick);
                 return;
             // FSQ_PQ (ML-KEM pieces): not supported here; the answer stays classic
         }
@@ -266,6 +276,7 @@ public sealed class Engine
             list[list.Count - 1].Wipe();
             list.RemoveAt(list.Count - 1);
         }
+        SendHeld(nick);
         if (renewal)
             return;
         var sn = SafetyNumber(nick);
@@ -308,6 +319,9 @@ public sealed class Engine
         _helloSent.Clear();
         _resetSent.Clear();
         _channelLast.Clear();
+        _parts.Clear();
+        _fallback.Clear();
+        _sas.Clear();
     }
 
     // ---------------- incoming lines ----------------
@@ -397,6 +411,8 @@ public sealed class Engine
                     return (Failed(body, "too old (or the sender's clock is far off): possible replay"), false, false);
             }
             _channelLast[id] = counter;
+            // channel counters are clock times, so only the part numbers of split lines can show a loss
+            TrackParts(channel, from, cp, checkMiddle: true);
             return (cp.Text + Mark, cp.IsAction, false);
         }
         if (!Session.TryReadShortId(raw, out var sid))
@@ -432,6 +448,7 @@ public sealed class Engine
             HandleControl(from, p.Text);
             return (p.Text, false, true);
         }
+        TrackParts(from, from, p, checkMiddle: false);
         return (p.Text + Mark, p.IsAction, false);
     }
 
@@ -445,6 +462,10 @@ public sealed class Engine
         else if (parts[0] is "gkey" or "gkeyreq")
         {
             // group channels are not supported yet: the sender keeps the lines readable for cpIRC users only
+        }
+        else if (parts.Length == 3 && parts[0] is "sas1" or "sas2" or "sas3")
+        {
+            HandleEmojiControl(from, parts[0], parts[1], parts[2]);
         }
         else if (parts[0] == "dcc")
         {
@@ -469,6 +490,16 @@ public sealed class Engine
         {
             _handshakes.Remove(a);
             _handshakes[b] = h;
+        }
+        if (_held.TryGetValue(a, out var held))
+        {
+            _held.Remove(a);
+            _held[b] = held;
+        }
+        if (_sas.TryGetValue(a, out var sas))
+        {
+            _sas.Remove(a);
+            _sas[b] = sas;
         }
         if (Pin(oldNick) is { } pin && Pin(newNick) == null)
         {
@@ -504,25 +535,36 @@ public sealed class Engine
         var plain = action ? text.Substring(8, text.Length - 9) : text;
         byte flags = action ? Plain.FlagAction : (byte)0;
 
-        Func<string, string>? encrypt = null;
+        Func<string, byte, string>? encryptWith = null;
         if (_h.IsChannel(target))
         {
             if (ChannelKey(target) is { } keyText)
             {
                 var key = Channel.DeriveKey(keyText, target);
-                encrypt = t =>
+                encryptWith = (t, fl) =>
                 {
                     ulong now = (ulong)(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1000);
                     _channelCounter = Math.Max(_channelCounter + 1, now);
-                    return Channel.Encrypt(key, target, _h.MyNick, _channelCounter, t, flags);
+                    return Channel.Encrypt(key, target, _h.MyNick, _channelCounter, t, fl);
                 };
             }
         }
         else if (ActiveSession(target) is { } session)
         {
-            encrypt = t => session.Encrypt(t, flags);
+            encryptWith = (t, fl) => session.Encrypt(t, fl);
         }
-        if (encrypt == null)
+        else if (MustWaitForSession(target))
+        {
+            // a contact whose identity we know never drops to FiSH 10 or plain text by itself
+            if (HasPendingIdentity(target))
+            {
+                _h.Info(target, $"Not sent: {target}'s Fish² identity changed. Check it with them, then /fsq trust {target}; or /fsq fallback {target} to send without Fish².");
+                return "";
+            }
+            Hold(target, raw);
+            return ""; // not sent now (the plugin drops the line)
+        }
+        if (encryptWith == null)
             return raw;
 
         // keep every encrypted line under 512 bytes including how others see our prefix
@@ -530,9 +572,12 @@ public sealed class Engine
         int budget = 510 - (line.Command.Length + target.Length + 4) - (_h.MyNick.Length + 64) - PrefixFor(line.Command, target).Length;
         var pieces = SplitUtf8(plain, Math.Max(16, Fsq.MaxTextBytes(budget, header)));
         var lines = new List<string>();
-        foreach (var piece in pieces)
+        for (int i = 0; i < pieces.Count; i++)
         {
-            var wire = encrypt(piece);
+            var piece = pieces[i];
+            // mark split lines (part number, "more follows") so the receiver notices a lost part
+            byte partFlags = Plain.PartFlags(flags, i, pieces.Count);
+            var wire = encryptWith(piece, partFlags);
             Remember(wire.Substring(Fsq.Prefix.Length), action ? "\u0001ACTION " + piece + "\u0001" : piece);
             var copy = IrcLine.Parse(raw);
             copy.Params[copy.Params.Count - 1] = PrefixFor(line.Command, target) + wire;

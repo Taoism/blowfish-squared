@@ -10,6 +10,9 @@ public readonly struct Plain
 {
     public const byte FlagAction = 1;
     public const byte FlagControl = 2;
+    /// <summary>The line was split: another part of the same message follows.</summary>
+    public const byte FlagMore = 4;
+    private const int PartShift = 3;
 
     public Plain(string text, byte flags, FsqError error = FsqError.None)
     {
@@ -24,7 +27,14 @@ public readonly struct Plain
     public bool Ok => Error == FsqError.None;
     public bool IsAction => (Flags & FlagAction) != 0;
     public bool IsControl => (Flags & FlagControl) != 0;
+    public bool More => (Flags & FlagMore) != 0;
+    /// <summary>Which part of a split message this is, modulo 32 (0 for a line that was not split).</summary>
+    public int Part => Flags >> PartShift;
     public static Plain Fail(FsqError e) => new("", 0, e);
+
+    /// <summary>Flags for part <paramref name="index"/> (from 0) of a message split into <paramref name="count"/> lines.</summary>
+    public static byte PartFlags(byte flags, int index, int count) =>
+        count <= 1 ? flags : (byte)(flags | ((index & 31) << PartShift) | (index < count - 1 ? FlagMore : 0));
 }
 
 /// <summary>
@@ -60,6 +70,10 @@ public sealed class Session
     public byte[] PeerIdentity { get; }
     public DateTime Created { get; }
     public uint ShortId => Fsq.ReadU32(_id, 0);
+    /// <summary>Messages from the other side that were skipped over and have not arrived (yet).</summary>
+    public Gaps Gaps { get; } = new();
+    /// <summary>The other side sent FSQ_RESET: nothing more is sent with this session, but it still reads until a new one is up.</summary>
+    public bool Retired { get; set; }
     public bool WantsRenewal => _sendCounter >= 1000 || DateTime.UtcNow - Created > TimeSpan.FromHours(24);
 
     public static bool TryReadShortId(byte[] raw, out uint id)
@@ -142,6 +156,7 @@ public sealed class Session
             {
                 Fsq.Wipe(_recvChain);
                 _recvChain = nextChain;
+                Gaps.Open(_recvNext, counter, DateTime.UtcNow);
                 _recvNext = newNext;
                 foreach (var kv in newSkips)
                     _skipped[kv.Key] = kv.Value;
@@ -156,6 +171,7 @@ public sealed class Session
             {
                 Fsq.Wipe(_skipped[counter]);
                 _skipped.Remove(counter);
+                Gaps.Close(counter);
             }
             if (!Fsq.TryUnpad(plain, out var flags, out var text))
                 return Plain.Fail(FsqError.Malformed);

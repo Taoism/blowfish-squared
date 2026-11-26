@@ -12,6 +12,11 @@ namespace Fish2.Tests;
 public sealed class EngineInteropTests : IDisposable
 {
     private readonly string _dir = Directory.CreateTempSubdirectory("fish2-engine").FullName;
+    /// <summary>Lets a test lose lines on the way (true = dropped).</summary>
+    private Func<string, bool> _dropFromCp = _ => false;
+    private Func<string, bool> _dropFromAdi = _ => false;
+    /// <summary>While set, AdiIRC's lines wait here instead of reaching cpIRC.</summary>
+    private List<string>? _adiPaused;
 
     public void Dispose()
     {
@@ -52,7 +57,10 @@ public sealed class EngineInteropTests : IDisposable
         public void Send(string line)
         {
             foreach (var l in Engine.Outgoing(line).Split("\r\n"))
-                ToServer(l);
+            {
+                if (l.Length > 0) // "" = the plugin held the line back (AdiIRC sends nothing)
+                    ToServer(l);
+            }
         }
 
         public void Receive(string line)
@@ -74,13 +82,17 @@ public sealed class EngineInteropTests : IDisposable
         cp.TestSink = line =>
         {
             wire.Add("cp> " + line);
-            adi.Receive($":{cpNick}!u@host.cp {line}");
+            if (!_dropFromCp(line))
+                adi.Receive($":{cpNick}!u@host.cp {line}");
         };
         // AdiIRC → server → cpIRC (and back to AdiIRC for channel lines, as servers do not echo by default)
         adi.ToServer = line =>
         {
             wire.Add("adi> " + line);
-            cp.HandleLine(null, $":{adiNick}!u@host.adi {line}");
+            if (_adiPaused != null)
+                _adiPaused.Add(line);
+            else if (!_dropFromAdi(line))
+                cp.HandleLine(null, $":{adiNick}!u@host.adi {line}");
         };
         cp.HandleLine(null, $":irc 001 {cpNick} :Welcome");
         adi.Receive($":irc 001 {adiNick} :Welcome");
@@ -158,5 +170,131 @@ public sealed class EngineInteropTests : IDisposable
         Assert.NotNull(adi.Engine.ActiveSession("cpuser"));
         cp.SendMessage("adiuser", "after the restart");
         Assert.Contains(adi.Shown, s => s.Contains(":after the restart", StringComparison.Ordinal));
+    }
+
+    // ---------------- hardening: emoji, no downgrade, missing lines ----------------
+
+    private static string Names((string Emoji, string Name)[] e) => string.Join(", ", e.Select(x => x.Name));
+
+    [Theory]
+    [InlineData("cpuser", "adiuser")]
+    [InlineData("alice", "zed")]
+    public async Task EmojiComparisonStartedByCpIrc(string cpNick, string adiNick)
+    {
+        var (cp, adi, _, _) = Pair(cpNick, adiNick);
+        cp.Squared.Offer(adiNick, force: true);
+        var emoji = await cp.Squared.CompareEmojiAsync(adiNick);
+        Assert.NotNull(emoji);
+        Assert.Contains(adi.InfoLines, l => l.EndsWith("Emoji for " + cpNick + ": " + Names(emoji), StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void EmojiComparisonStartedByThePlugin()
+    {
+        var (cp, adi, cpLines, _) = Pair("cpuser", "adiuser");
+        cp.Squared.Offer("adiuser", force: true);
+        (string Emoji, string Name)[]? cpSaw = null;
+        cp.Squared.EmojiCompared += (_, e) => cpSaw = e;
+        Assert.True(adi.Engine.StartEmojiCompare("cpuser"));
+        Assert.NotNull(cpSaw);
+        Assert.Contains(adi.InfoLines, l => l.EndsWith("Emoji for cpuser: " + Names(cpSaw!), StringComparison.Ordinal));
+        Assert.Contains(cpLines, x => x.Line.Text.StartsWith("Emoji for adiuser:", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void PluginRefusesARevealThatBreaksTheCommitment()
+    {
+        var (cp, adi, _, _) = Pair("cpuser", "adiuser");
+        cp.Squared.Offer("adiuser", force: true);
+        _dropFromAdi = l => l.StartsWith("PRIVMSG", StringComparison.Ordinal); // cpIRC never sees the sas2 answer
+        _ = cp.Squared.CompareEmojiAsync("adiuser");
+        var id = adi.Engine.EmojiCompareId("cpuser");
+        Assert.NotNull(id);
+        adi.Engine.HandleEmojiControl("cpuser", "sas3", id!, Fsq.B64(new byte[32]));
+        Assert.Contains(adi.InfoLines, l => l.Contains("FAILED", StringComparison.Ordinal));
+        Assert.DoesNotContain(adi.InfoLines, l => l.Contains("Emoji for", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ForgedResetMakesThePluginHoldNotFallBack()
+    {
+        var (cp, adi, cpLines, wire) = Pair("cpuser", "adiuser");
+        adi.FishKeys.Add("cpuser"); // FiSH 10 would encrypt with its own key if the line went out as plain text
+        cp.Squared.Offer("adiuser", force: true);
+        Assert.NotNull(adi.Engine.ActiveSession("cpuser"));
+
+        _adiPaused = [];
+        adi.Receive(":cpuser!u@host.cp NOTICE adiuser :FSQ_RESET 1"); // forged by the server
+        Assert.Null(adi.Engine.ActiveSession("cpuser"));
+        adi.Send("PRIVMSG cpuser :held back");
+        Assert.Equal(1, adi.Engine.HeldCount("cpuser"));
+        Assert.DoesNotContain(_adiPaused, l => l.Contains("held back", StringComparison.Ordinal));
+        Assert.Contains(adi.InfoLines, l => l.Contains("Waiting for the Fish² session", StringComparison.Ordinal));
+
+        // the server lets the new handshake through: the line goes out with Fish²
+        var pending = _adiPaused;
+        _adiPaused = null;
+        foreach (var l in pending)
+            cp.HandleLine(null, $":adiuser!u@host.adi {l}");
+        Assert.Equal(0, adi.Engine.HeldCount("cpuser"));
+        Assert.Contains(cpLines, x => x.Line.Text == "held back" && x.Line.Crypt == CryptState.Squared);
+        Assert.DoesNotContain(wire, w => w.Contains(":held back", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void PluginFallbackOnlyWhenAllowed()
+    {
+        var (cp, adi, _, wire) = Pair("cpuser", "adiuser");
+        cp.Squared.Offer("adiuser", force: true);
+        adi.Receive(":cpuser!u@host.cp QUIT :gone"); // session gone, pin stays
+        _adiPaused = [];
+        adi.Send("PRIVMSG cpuser :one");
+        Assert.Equal(1, adi.Engine.HeldCount("cpuser"));
+        adi.Engine.Tick(DateTime.UtcNow + TimeSpan.FromMinutes(2));
+        Assert.Contains(adi.InfoLines, l => l.Contains("/fsq fallback cpuser", StringComparison.Ordinal));
+        Assert.Equal(1, adi.Engine.AllowFallback("cpuser"));
+        Assert.Contains(_adiPaused, l => l == "PRIVMSG cpuser :one"); // plain now: FiSH 10 would encrypt it if it had a key
+        Assert.DoesNotContain(wire, w => w.Contains("+FSQ", StringComparison.Ordinal) && w.Contains("one", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void CpIrcNoticesTheLostEndOfAPluginMessage()
+    {
+        var (cp, adi, cpLines, _) = Pair("cpuser", "adiuser");
+        cp.Squared.Offer("adiuser", force: true);
+        var longText = string.Concat(Enumerable.Repeat("long text ", 120)).Trim();
+        var sent = new List<string>();
+        _dropFromAdi = l =>
+        {
+            if (!l.StartsWith("PRIVMSG", StringComparison.Ordinal))
+                return false;
+            sent.Add(l);
+            return sent.Count >= 3; // the third and later pieces get lost
+        };
+        adi.Send($"PRIVMSG cpuser :{longText}");
+        Assert.True(sent.Count >= 3);
+        cp.Squared.CheckMissing(DateTime.UtcNow + TimeSpan.FromMinutes(1));
+        Assert.Contains(cpLines, x => x.Line.Text.Contains("The end of a long message from adiuser did not arrive", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void PluginNoticesLostCpIrcLines()
+    {
+        var (cp, adi, _, _) = Pair("cpuser", "adiuser");
+        cp.Squared.Offer("adiuser", force: true);
+        int n = 0;
+        _dropFromCp = l => l.StartsWith("PRIVMSG", StringComparison.Ordinal) && ++n == 2;
+        foreach (var t in new[] { "one", "two", "three" })
+            cp.SendMessage("adiuser", t);
+        adi.Engine.Tick(DateTime.UtcNow + TimeSpan.FromMinutes(1));
+        Assert.Contains(adi.InfoLines, l => l.Contains("1 Fish² message from cpuser did not arrive", StringComparison.Ordinal));
+
+        // and the lost end of a split one
+        var longText = string.Concat(Enumerable.Repeat("words again ", 120)).Trim();
+        int pieces = 0;
+        _dropFromCp = l => l.StartsWith("PRIVMSG", StringComparison.Ordinal) && ++pieces >= 3;
+        cp.SendMessage("adiuser", longText);
+        adi.Engine.Tick(DateTime.UtcNow + TimeSpan.FromMinutes(1));
+        Assert.Contains(adi.InfoLines, l => l.Contains("The end of a long message from cpuser did not arrive", StringComparison.Ordinal));
     }
 }

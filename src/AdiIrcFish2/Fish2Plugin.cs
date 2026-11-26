@@ -27,6 +27,7 @@ public class Fish2Plugin : IPlugin
     private readonly Dictionary<IServer, Engine> _engines = new();
     private readonly object _lock = new();
     private bool _debug;
+    private System.Threading.Timer? _tick;
 
     /// <summary>
     /// Sends and window output run here, in order, after the data event has returned. Calling AdiIRC back from
@@ -66,6 +67,8 @@ public class Fish2Plugin : IPlugin
         _host.OnStringDataReceived += OnReceived;
         _host.OnStringDataSent += OnSent;
         _host.HookCommand("fsq", OnCommand);
+        // held lines that wait too long, emoji comparisons without an answer, lines that went missing
+        _tick = new System.Threading.Timer(_ => Tick(), null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
         Log($"loaded {PluginVersion}; blow.ini: {_blowIni.Path ?? "not found"}");
     }
 
@@ -82,8 +85,25 @@ public class Fish2Plugin : IPlugin
         }
     }
 
+    private void Tick()
+    {
+        try
+        {
+            lock (_lock)
+            {
+                foreach (var e in _engines.Values)
+                    e.Tick();
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("error (tick): " + ex.Message);
+        }
+    }
+
     public void Dispose()
     {
+        _tick?.Dispose();
         _host.OnStringDataReceived -= OnReceived;
         _host.OnStringDataSent -= OnSent;
         _host.UnHookCommand("fsq");
@@ -144,7 +164,9 @@ public class Fish2Plugin : IPlugin
                 result = EngineFor(e.Server).Outgoing(line);
             if (_debug && (line.Contains("FSQ") || result != line))
                 Log($"out {Cut(line)} -> {Cut(result)}");
-            if (!ReferenceEquals(result, line) && result != line)
+            if (result.Length == 0 && line.Length > 0)
+                e.Data = ""; // held until the Fish² session is up (or not sent at all)
+            else if (!ReferenceEquals(result, line) && result != line)
                 e.Data = result + ending;
         }
         catch (Exception ex)
@@ -219,9 +241,35 @@ public class Fish2Plugin : IPlugin
                     return;
                 case "safety":
                     if (arg != null && engine.SafetyNumber(arg) is { } sn)
-                        Say($"safety number with {arg}: {sn}  —  emoji: {string.Join(", ", engine.SafetyEmoji(arg)!)}{(engine.IsVerified(arg) ? "  (verified)" : "")}");
+                        Say($"safety number with {arg}: {sn}{(engine.IsVerified(arg) ? "  (verified)" : "")}  —  or compare emoji live: /fsq emoji {arg}");
                     else
                         Say($"no Fish² identity known for {arg} yet.");
+                    return;
+                case "emoji":
+                    if (arg == null || arg.StartsWith("#", StringComparison.Ordinal) || !engine.StartEmojiCompare(arg))
+                        Say($"no Fish² session with {arg} right now (/fsq start <nick>).");
+                    return;
+                case "fallback":
+                    if (arg == null || arg.StartsWith("#", StringComparison.Ordinal))
+                    {
+                        Say("/fsq fallback <nick>");
+                        return;
+                    }
+                    {
+                        int n = engine.AllowFallback(arg);
+                        Say($"lines to {arg} may go out without Fish² (through FiSH or in plain text) until a Fish² session is up again{(n > 0 ? $"; {n} waiting line(s) sent" : "")}.");
+                    }
+                    return;
+                case "discard":
+                    if (arg == null)
+                    {
+                        Say("/fsq discard <nick>");
+                        return;
+                    }
+                    {
+                        int n = engine.DiscardHeld(arg);
+                        Say(n == 0 ? $"no lines wait for {arg}." : $"{n} waiting line(s) to {arg} dropped.");
+                    }
                     return;
                 case "verify":
                 case "unverify":
@@ -277,10 +325,12 @@ public class Fish2Plugin : IPlugin
                 case "status":
                     Say($"your fingerprint: {Identity.Fingerprint(engine.Identity.PublicKey)}; FiSH blow.ini: {_blowIni.Path ?? "not found"}.");
                     if (arg != null && !arg.StartsWith("#", StringComparison.Ordinal))
-                        Say(engine.ActiveSession(arg) != null ? $"session with {arg}: active{(engine.IsVerified(arg) ? ", verified" : "")}." : $"no session with {arg}.");
+                        Say(engine.ActiveSession(arg) != null ? $"session with {arg}: active{(engine.IsVerified(arg) ? ", verified" : "")}."
+                            : engine.HeldCount(arg) > 0 ? $"no session with {arg}; {engine.HeldCount(arg)} line(s) wait for it (/fsq fallback or /fsq discard)."
+                            : $"no session with {arg}.");
                     return;
                 default:
-                    Say("/fsq start <nick> · /fsq safety <nick> · /fsq verify <nick> · /fsq trust <nick> · /fsq key <#chan> [fsq:key|-del] · /fsq newkey <#chan> · /fsq mark on|off · /fsq status [nick]");
+                    Say("/fsq start <nick> · /fsq safety <nick> · /fsq emoji <nick> · /fsq verify <nick> · /fsq trust <nick> · /fsq fallback <nick> · /fsq discard <nick> · /fsq key <#chan> [fsq:key|-del] · /fsq newkey <#chan> · /fsq mark on|off · /fsq status [nick]");
                     return;
             }
         }

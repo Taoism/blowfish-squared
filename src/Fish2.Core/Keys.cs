@@ -129,17 +129,21 @@ public sealed class Identity
         "Anchor", "Headphones", "Folder", "Pin",
     };
 
-    /// <summary>Seven emoji names (42 bits) for a pair of identities, the same on both sides.</summary>
-    public static string[] SafetyEmoji(byte[] a, byte[] b)
+    /// <summary>
+    /// Seven emoji names (42 bits) from a hash. Only safe as the result of the live comparison (Engine.CompareEmoji),
+    /// where a commitment stops a man in the middle from searching for matching keys.
+    /// </summary>
+    public static string[] EmojiFromHash(byte[] h)
     {
-        bool aFirst = CompareBytes(a, b) <= 0;
-        var h = Fsq.Sha256(Fsq.Concat(Fsq.Label, Fsq.Utf8("emoji"), aFirst ? a : b, aFirst ? b : a));
         ulong bits = Fsq.ReadU64(h, 0);
         var r = new string[7];
         for (int i = 0; i < 7; i++)
             r[i] = EmojiNames[(int)((bits >> (58 - 6 * i)) & 63)];
         return r;
     }
+
+    /// <summary>-1, 0 or 1 like a bytewise comparison (for sorting two identity keys).</summary>
+    public static int Compare(byte[] a, byte[] b) => CompareBytes(a, b);
 }
 
 /// <summary>An ephemeral ECDH P-256 key for one handshake.</summary>

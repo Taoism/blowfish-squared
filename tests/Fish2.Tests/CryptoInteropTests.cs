@@ -70,7 +70,8 @@ public class CryptoInteropTests
         using var b = FsqIdentity.Create();
         Assert.Equal(FsqIdentity.SafetyNumber(a.PublicKey, b.PublicKey), Identity.SafetyNumber(a.PublicKey, b.PublicKey));
         Assert.Equal(FsqIdentity.SafetyNumber(b.PublicKey, a.PublicKey), Identity.SafetyNumber(b.PublicKey, a.PublicKey));
-        Assert.Equal(FsqIdentity.SafetyEmoji(a.PublicKey, b.PublicKey).Select(e => e.Name), Identity.SafetyEmoji(b.PublicKey, a.PublicKey));
+        byte[] id = Fsq.Random(8), nA = Fsq.Random(32), nB = Fsq.Random(32);
+        Assert.Equal(cpIRC.Core.Irc.FishSquaredEngine.CompareEmoji(a.PublicKey, b.PublicKey, id, nA, nB).Select(e => e.Name), Engine.CompareEmoji(b.PublicKey, a.PublicKey, id, nA, nB));
         Assert.Equal(FsqIdentity.Fingerprint(b.PublicKey), Identity.Fingerprint(b.PublicKey));
         // an identity survives export/import
         var again = Identity.Import(a.ExportPrivate());
