@@ -69,6 +69,8 @@ public sealed class Session
 
     public byte[] PeerIdentity { get; }
     public DateTime Created { get; }
+    /// <summary>The keys also came from ML-KEM-768 (hybrid): safe against a later quantum computer.</summary>
+    public bool PostQuantum { get; init; }
     public uint ShortId => Fsq.ReadU32(_id, 0);
     /// <summary>Messages from the other side that were skipped over and have not arrived (yet).</summary>
     public Gaps Gaps { get; } = new();
@@ -194,13 +196,24 @@ public sealed class Session
 }
 
 /// <summary>
-/// The classic Blowfish² handshake (signed ephemeral ECDH): FSQ_INIT, FSQ_RESP, FSQ_FIN. ML-KEM pieces (FSQ_PQ,
-/// "pq=n") from the other side are ignored, which the protocol allows: the answer is then classic.
+/// The Blowfish² handshake (signed ephemeral ECDH), optionally hybrid with ML-KEM-768 as in cpIRC:
+/// <code>
+/// A → B  FSQ_PQ 1 sid i/n piece …  FSQ_INIT 1 sid ephA idA [pq=n]
+/// B → A  FSQ_PQ 1 sid i/m piece …  FSQ_RESP 1 sid ephB idB sigB [pq=m]
+/// A → B  FSQ_FIN 1 sid sigA
+/// TH = SHA-256(L | "handshake" | sid | ephA | idA | ephB | idB [| "pq" | SHA-256(ek) | SHA-256(ct)])
+/// keys = HKDF(ECDH [| ML-KEM secret], salt = TH)
+/// </code>
 /// </summary>
 public sealed class Handshake
 {
+    /// <summary>Base64 characters per FSQ_PQ piece (cpIRC uses the same).</summary>
+    public const int PieceChars = 380;
+
     private readonly Identity _me;
     private readonly Ephemeral _eph = new();
+    private MlKem768? _kem;               // initiator: our ML-KEM key pair
+    private byte[]? _ek, _ct, _pqSecret;
     private byte[]? _th;
     private byte[]? _shared;
 
@@ -215,17 +228,54 @@ public sealed class Handshake
     public bool Initiator { get; }
     public byte[]? PeerIdentity { get; private set; }
     public DateTime Started { get; } = DateTime.UtcNow;
+    /// <summary>We offered ML-KEM (initiator).</summary>
+    public bool OfferedPostQuantum => _kem != null;
+    /// <summary>The handshake includes ML-KEM.</summary>
+    public bool PostQuantum => _pqSecret != null;
 
-    public static Handshake Start(Identity me, out string init)
+    public static Handshake Start(Identity me, out string init) => Start(me, false, out init, out _);
+
+    /// <summary>A: starts; with <paramref name="offerPostQuantum"/>, <paramref name="pqLines"/> must be sent before the INIT.</summary>
+    public static Handshake Start(Identity me, bool offerPostQuantum, out string init, out List<string> pqLines)
     {
         var hs = new Handshake(me, Fsq.Random(16), true);
-        init = $"FSQ_INIT {Fsq.Version} {Fsq.B64(hs.SessionId)} {Fsq.B64(hs._eph.PublicKey)} {Fsq.B64(me.PublicKey)}";
+        var sid = Fsq.B64(hs.SessionId);
+        init = $"FSQ_INIT {Fsq.Version} {sid} {Fsq.B64(hs._eph.PublicKey)} {Fsq.B64(me.PublicKey)}";
+        pqLines = new List<string>();
+        if (offerPostQuantum)
+        {
+            hs._kem = MlKem768.Generate();
+            hs._ek = hs._kem.EncapsulationKey;
+            pqLines = Pieces(sid, hs._ek);
+            init += $" pq={pqLines.Count}";
+        }
         return hs;
     }
 
-    public static Handshake? Respond(Identity me, string[] parts, out string? resp)
+    /// <summary>"FSQ_PQ 1 &lt;sid&gt; &lt;i&gt;/&lt;n&gt; &lt;base64 piece&gt;" lines carrying <paramref name="data"/>.</summary>
+    public static List<string> Pieces(string sid, byte[] data)
+    {
+        var b64 = Fsq.B64(data);
+        int n = (b64.Length + PieceChars - 1) / PieceChars;
+        var lines = new List<string>(n);
+        for (int i = 0; i < n; i++)
+            lines.Add($"FSQ_PQ {Fsq.Version} {sid} {i + 1}/{n} {b64.Substring(i * PieceChars, Math.Min(PieceChars, b64.Length - i * PieceChars))}");
+        return lines;
+    }
+
+    /// <summary>The number of FSQ_PQ pieces announced by "pq=n" at <paramref name="index"/> (0 = none).</summary>
+    public static int AnnouncedPieces(string[] parts, int index) =>
+        parts.Length > index && parts[index].StartsWith("pq=", StringComparison.Ordinal)
+        && int.TryParse(parts[index].Substring(3), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n)
+        && n > 0 && n < 20 ? n : 0;
+
+    public static Handshake? Respond(Identity me, string[] parts, out string? resp) => Respond(me, parts, null, out resp, out _);
+
+    /// <summary>B: answers an FSQ_INIT; hybrid when <paramref name="peerEk"/> (A's ML-KEM key from its pieces) is given.</summary>
+    public static Handshake? Respond(Identity me, string[] parts, byte[]? peerEk, out string? resp, out List<string> pqLines)
     {
         resp = null;
+        pqLines = new List<string>();
         if (parts.Length < 5 || parts[1] != "1")
             return null;
         var sid = Fsq.FromB64(parts[2]);
@@ -237,25 +287,48 @@ public sealed class Handshake
         hs._shared = hs._eph.Agree(ephA);
         if (hs._shared == null)
             return null;
-        hs._th = Transcript(sid, ephA, idA, hs._eph.PublicKey, me.PublicKey);
+        if (peerEk != null)
+        {
+            if (MlKem768.Encapsulate(peerEk) is not { } enc)
+                return null; // a broken ML-KEM key: the whole INIT is broken
+            hs._ek = peerEk;
+            hs._ct = enc.Ciphertext;
+            hs._pqSecret = enc.Secret;
+            pqLines = Pieces(parts[2], enc.Ciphertext);
+        }
+        hs._th = hs.Transcript(sid, ephA, idA, hs._eph.PublicKey, me.PublicKey);
         var sig = me.Sign(Fsq.Concat(hs._th, Fsq.Utf8("resp")));
         resp = $"FSQ_RESP {Fsq.Version} {parts[2]} {Fsq.B64(hs._eph.PublicKey)} {Fsq.B64(me.PublicKey)} {Fsq.B64(sig)}";
+        if (hs.PostQuantum)
+            resp += $" pq={pqLines.Count}";
         return hs;
     }
 
-    /// <summary>A: checks FSQ_RESP (a hybrid answer to our classic offer is refused); returns the session and FSQ_FIN.</summary>
-    public Session? Complete(string[] parts, out string? fin)
+    public Session? Complete(string[] parts, out string? fin) => Complete(parts, null, out fin);
+
+    /// <summary>A: checks FSQ_RESP; <paramref name="peerCt"/> is the ML-KEM ciphertext from its pieces, if any.</summary>
+    public Session? Complete(string[] parts, byte[]? peerCt, out string? fin)
     {
         fin = null;
         if (!Initiator || parts.Length < 6 || parts[1] != "1" || Fsq.FromB64(parts[2]) is not { } sid || !Fsq.Equal(sid, SessionId))
             return null;
-        if (parts.Length > 6 && parts[6].StartsWith("pq=", StringComparison.Ordinal))
-            return null; // we never offered ML-KEM
         var ephB = Fsq.FromB64(parts[3]);
         var idB = Fsq.FromB64(parts[4]);
         var sigB = Fsq.FromB64(parts[5]);
         if (ephB is not { Length: 65 } || idB is not { Length: 65 } || sigB is not { Length: 64 })
             return null;
+        if (AnnouncedPieces(parts, 6) > 0)
+        {
+            // a hybrid answer: we must have offered ML-KEM and have their ciphertext
+            if (_kem == null || peerCt == null || _kem.Decapsulate(peerCt) is not { } secret)
+                return null;
+            _pqSecret = secret;
+            _ct = peerCt;
+        }
+        else
+        {
+            _ek = null; // classic answer: no ML-KEM in the transcript
+        }
         _th = Transcript(SessionId, _eph.PublicKey, _me.PublicKey, ephB, idB);
         if (!Identity.Verify(idB, Fsq.Concat(_th, Fsq.Utf8("resp")), sigB))
             return null;
@@ -278,17 +351,29 @@ public sealed class Handshake
         return MakeSession();
     }
 
-    private static byte[] Transcript(byte[] sid, byte[] ephA, byte[] idA, byte[] ephB, byte[] idB) =>
-        Fsq.Sha256(Fsq.Concat(Fsq.Label, Fsq.Utf8("handshake"), sid, ephA, idA, ephB, idB));
+    private byte[] Transcript(byte[] sid, byte[] ephA, byte[] idA, byte[] ephB, byte[] idB)
+    {
+        var classic = Fsq.Concat(Fsq.Label, Fsq.Utf8("handshake"), sid, ephA, idA, ephB, idB);
+        return _pqSecret == null
+            ? Fsq.Sha256(classic)
+            : Fsq.Sha256(Fsq.Concat(classic, Fsq.Utf8("pq"), Fsq.Sha256(_ek!), Fsq.Sha256(_ct!)));
+    }
 
     private Session MakeSession()
     {
-        var prk = Fsq.Extract(_th!, _shared!);
+        var ikm = _pqSecret == null ? _shared! : Fsq.Concat(_shared!, _pqSecret);
+        var prk = Fsq.Extract(_th!, ikm);
         var ab = Fsq.Expand(prk, "a->b", 32);
         var ba = Fsq.Expand(prk, "b->a", 32);
+        bool pq = _pqSecret != null;
         Fsq.Wipe(prk);
+        Fsq.Wipe(ikm);
         Fsq.Wipe(_shared);
-        return Initiator ? new Session(SessionId, ab, ba, true, PeerIdentity!) : new Session(SessionId, ba, ab, false, PeerIdentity!);
+        Fsq.Wipe(_pqSecret);
+        _kem?.Wipe();
+        return Initiator
+            ? new Session(SessionId, ab, ba, true, PeerIdentity!) { PostQuantum = pq }
+            : new Session(SessionId, ba, ab, false, PeerIdentity!) { PostQuantum = pq };
     }
 }
 

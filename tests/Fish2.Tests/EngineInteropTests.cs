@@ -9,7 +9,7 @@ namespace Fish2.Tests;
 /// The plugin engine and a real cpIRC session talking through an in-process "server": what one side sends
 /// arrives at the other with the sender's prefix, through the same hooks AdiIRC uses (outgoing, then incoming).
 /// </summary>
-public sealed class EngineInteropTests : IDisposable
+public sealed partial class EngineInteropTests : IDisposable
 {
     private readonly string _dir = Directory.CreateTempSubdirectory("fish2-engine").FullName;
     /// <summary>Lets a test lose lines on the way (true = dropped).</summary>
@@ -49,9 +49,17 @@ public sealed class EngineInteropTests : IDisposable
         public string MyNick => nick;
         public bool IsChannel(string target) => target.StartsWith('#');
         public void SendRaw(string line) => Send(line);
-        public void Info(string target, string text) => InfoLines.Add($"{target}: {text}");
+        public void Info(string target, string text)
+        {
+            lock (InfoLines)
+                InfoLines.Add($"{target}: {text}");
+        }
         public bool FishWouldEncrypt(string command, string target) => command == "PRIVMSG" && FishKeys.Contains(target);
         public string PlainPrefix => "+p ";
+        public void ShowIncoming(string rawLine) => Shown.Add(rawLine);
+        public string DownloadFolder { get; set; } = Path.GetTempPath();
+        public System.Net.IPAddress? DccAddress => System.Net.IPAddress.Loopback;
+        public int DccPort => 0;
 
         /// <summary>What AdiIRC does with a line it sends: plugin hook, then the socket.</summary>
         public void Send(string line)

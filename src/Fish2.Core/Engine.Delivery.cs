@@ -148,6 +148,7 @@ public sealed partial class Engine
             if (lost > 0)
                 _h.Info(kv.Key, $"{lost} Blowfish² message{(lost == 1 ? "" : "s")} from {kv.Key} did not arrive (lost or held back on the way).");
         }
+        TickGroups(now);
         foreach (var kv in _parts.Where(kv => now - kv.Value.Since >= MissingAfter).ToList())
         {
             _parts.Remove(kv.Key);
@@ -177,10 +178,13 @@ public sealed partial class Engine
         return true;
     }
 
-    private void SendControl(string nick, string text)
+    /// <summary>Sends a control message inside the Blowfish² session; false when there is none.</summary>
+    private bool SendControl(string nick, string text)
     {
-        if (ActiveSession(nick) is { } session)
-            _h.SendRaw($"PRIVMSG {nick} :{PrefixFor("PRIVMSG", nick)}{session.Encrypt(text, Plain.FlagControl)}");
+        if (ActiveSession(nick) is not { } session)
+            return false;
+        _h.SendRaw($"PRIVMSG {nick} :{PrefixFor("PRIVMSG", nick)}{session.Encrypt(text, Plain.FlagControl)}");
+        return true;
     }
 
     /// <summary>The id of a running comparison (tests).</summary>

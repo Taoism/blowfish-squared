@@ -18,7 +18,7 @@ public class Fish2Plugin : IPlugin
     public string PluginName => "Blowfish²";
     public string PluginDescription => "Blowfish² end-to-end encryption (authenticated, forward secret) next to FiSH 10";
     public string PluginAuthor => "Taoism";
-    public string PluginVersion => "0.1.0";
+    public string PluginVersion => "0.2.0";
     public string PluginEmail => "";
 
     private IPluginHost _host = null!;
@@ -60,17 +60,45 @@ public class Fish2Plugin : IPlugin
     public void Initialize(IPluginHost pluginHost)
     {
         _host = pluginHost;
-        _store = new ProtectedStore(Path.Combine(_host.ConfigFolder, "fish2.dat"));
-        _blowIni = new BlowIniView(BlowIniView.Find(_host.ConfigFolder, _host.ProgramFolder));
-        _debug = File.Exists(Path.Combine(_host.ConfigFolder, "fish2-debug"));
-        new System.Threading.Thread(Work) { IsBackground = true, Name = "Blowfish² outbox" }.Start();
-        _host.OnStringDataReceived += OnReceived;
-        _host.OnStringDataSent += OnSent;
-        _host.HookCommand("fsq", OnCommand);
-        // held lines that wait too long, emoji comparisons without an answer, lines that went missing
-        _tick = new System.Threading.Timer(_ => Tick(), null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
-        Log($"loaded {PluginVersion}; blow.ini: {_blowIni.Path ?? "not found"}");
+        // nothing here may throw into AdiIRC: an exception from a plugin's Initialize stops AdiIRC's whole start-up
+        // (scripts included) without a word
+        try
+        {
+            _store = new ProtectedStore(Path.Combine(_host.ConfigFolder, "fish2.dat"));
+            if (_store.Problem is { } problem)
+            {
+                Log("store: " + problem);
+                _notice = problem;
+            }
+            _blowIni = new BlowIniView(BlowIniView.Find(_host.ConfigFolder, _host.ProgramFolder));
+            _debug = File.Exists(Path.Combine(_host.ConfigFolder, "fish2-debug"));
+            new System.Threading.Thread(Work) { IsBackground = true, Name = "Blowfish² outbox" }.Start();
+            _host.OnStringDataReceived += OnReceived;
+            _host.OnStringDataSent += OnSent;
+            _host.HookCommand("fsq", OnCommand);
+            // held lines that wait too long, emoji comparisons without an answer, lines that went missing
+            _tick = new System.Threading.Timer(_ => Tick(), null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
+            _active = true;
+            Log($"loaded {PluginVersion}; blow.ini: {_blowIni.Path ?? "not found"}");
+        }
+        catch (Exception ex)
+        {
+            Log("could not start, Blowfish² is off: " + ex);
+            try
+            {
+                _host.OnStringDataReceived -= OnReceived;
+                _host.OnStringDataSent -= OnSent;
+            }
+            catch (Exception)
+            {
+                // it was never hooked
+            }
+        }
     }
+
+    /// <summary>A message for the user that waits until AdiIRC has a window to show it in.</summary>
+    private string? _notice;
+    private bool _active;
 
     /// <summary>fish2.log in AdiIRC's settings folder: start-up and errors; with a "fish2-debug" file also Blowfish² lines.</summary>
     internal void Log(string text)
@@ -89,6 +117,11 @@ public class Fish2Plugin : IPlugin
     {
         try
         {
+            if (_notice is { } notice && _host.ActiveIWindow is { } w)
+            {
+                _notice = null;
+                Later(() => w.OutputText("\u000304Blowfish²\u000f " + notice));
+            }
             lock (_lock)
             {
                 foreach (var e in _engines.Values)
@@ -104,9 +137,12 @@ public class Fish2Plugin : IPlugin
     public void Dispose()
     {
         _tick?.Dispose();
-        _host.OnStringDataReceived -= OnReceived;
-        _host.OnStringDataSent -= OnSent;
-        _host.UnHookCommand("fsq");
+        if (_active)
+        {
+            _host.OnStringDataReceived -= OnReceived;
+            _host.OnStringDataSent -= OnSent;
+            _host.UnHookCommand("fsq");
+        }
         _outbox.CompleteAdding();
     }
 
@@ -300,6 +336,95 @@ public class Fish2Plugin : IPlugin
                         }
                         return;
                     }
+                case "group":
+                    {
+                        var chan = parts.Length > 1 ? parts[1] : window?.Name;
+                        if (chan == null || !chan.StartsWith("#", StringComparison.Ordinal))
+                        {
+                            Say("/fsq group <#channel> [off]");
+                            return;
+                        }
+                        bool off = parts.Length > 2 && parts[2].Equals("off", StringComparison.OrdinalIgnoreCase);
+                        engine.SetChannelKey(chan, off ? null : Group.KeyText);
+                        Say(off
+                            ? $"{chan} is no longer a Blowfish² group channel."
+                            : $"{chan} is a Blowfish² group channel: every member has an own signed key, handed out over Blowfish² queries (members cannot write as each other). Everyone in it needs Blowfish² (cpIRC, or AdiIRC with this plugin) and the same setting (cpIRC: key fsq:group).");
+                        return;
+                    }
+                case "pq":
+                    {
+                        bool off = parts.Length > 1 && parts[1].Equals("off", StringComparison.OrdinalIgnoreCase);
+                        if (parts.Length > 1)
+                            engine.SetPostQuantum(!off);
+                        foreach (var en in _engines.Values)
+                            en.SetPostQuantum(engine.OfferPostQuantum);
+                        Say(engine.OfferPostQuantum
+                            ? "post-quantum Blowfish²: on. New handshakes add ML-KEM-768 when the other side supports it."
+                            : "post-quantum Blowfish²: off. New handshakes are classic (P-256 only).");
+                        return;
+                    }
+                case "classic":
+                    if (arg == null || arg.StartsWith("#", StringComparison.Ordinal))
+                    {
+                        Say("/fsq classic <nick>");
+                        return;
+                    }
+                    engine.AllowClassic(arg);
+                    engine.EnsureSession(arg);
+                    return;
+                case "send":
+                    {
+                        // /fsq send [-a] <nick> <file>   (-a: active, we listen; default passive, they listen)
+                        var rest = parts.Skip(1).ToList();
+                        bool active = rest.Count > 0 && rest[0] == "-a";
+                        if (active)
+                            rest.RemoveAt(0);
+                        if (rest.Count < 2)
+                        {
+                            Say("/fsq send [-a] <nick> <file>  — sends a file end-to-end encrypted through Blowfish² (the other side needs cpIRC or this plugin).");
+                            return;
+                        }
+                        var file = string.Join(" ", rest.Skip(1)).Trim('"');
+                        engine.Dcc.Send(rest[0], file, passive: !active);
+                        return;
+                    }
+                case "dcc":
+                    {
+                        var all = engine.Dcc.All;
+                        if (all.Count == 0)
+                            Say("no Blowfish² DCC transfers on this connection.");
+                        foreach (var t in all)
+                            Say(t.ToString());
+                        return;
+                    }
+                case "accept":
+                case "reject":
+                case "cancel":
+                    {
+                        if (parts.Length < 2 || !int.TryParse(parts[1].TrimStart('#'), out var n))
+                        {
+                            Say($"/fsq {sub} <number>  (see /fsq dcc)");
+                            return;
+                        }
+                        bool ok = sub switch
+                        {
+                            "accept" => engine.Dcc.Accept(n),
+                            "reject" => engine.Dcc.Reject(n),
+                            _ => engine.Dcc.Find(n) is { IsActive: true } t && Cancel(t),
+                        };
+                        Say(ok ? $"DCC #{n}: {(sub == "accept" ? "accepted, saving to " + DccFolder : sub == "reject" ? "rejected" : "cancelled")}." : $"no DCC #{n} that can be {sub}ed (/fsq dcc).");
+                        return;
+                    }
+                case "dccfolder":
+                    if (parts.Length > 1)
+                        _store.Set("dccfolder", string.Join(" ", parts.Skip(1)).Trim('"'));
+                    Say($"received Blowfish² DCC files go to {DccFolder}.");
+                    return;
+                case "dccport":
+                    if (parts.Length > 1)
+                        _store.Set("dccport", parts[1] == "0" ? null : parts[1]);
+                    Say($"Blowfish² DCC listens on {(_store.Get("dccport") is { } port ? "port " + port : "any free port")} (needed for passive offers to you and for /fsq send -a).");
+                    return;
                 case "newkey":
                     {
                         var chan = parts.Length > 1 ? parts[1] : window?.Name;
@@ -324,16 +449,24 @@ public class Fish2Plugin : IPlugin
                     }
                 case "status":
                     Say($"your fingerprint: {Identity.Fingerprint(engine.Identity.PublicKey)}; FiSH blow.ini: {_blowIni.Path ?? "not found"}.");
+                    if (arg != null && engine.IsGroupChannel(arg))
+                        Say(engine.GroupStatus(arg));
                     if (arg != null && !arg.StartsWith("#", StringComparison.Ordinal))
-                        Say(engine.ActiveSession(arg) != null ? $"session with {arg}: active{(engine.IsVerified(arg) ? ", verified" : "")}."
+                        Say(engine.ActiveSession(arg) is { } active ? $"session with {arg}: active{(active.PostQuantum ? ", post-quantum (ML-KEM)" : "")}{(engine.IsVerified(arg) ? ", verified" : "")}."
                             : engine.HeldCount(arg) > 0 ? $"no session with {arg}; {engine.HeldCount(arg)} line(s) wait for it (/fsq fallback or /fsq discard)."
                             : $"no session with {arg}.");
                     return;
                 default:
-                    Say("/fsq start <nick> · /fsq safety <nick> · /fsq emoji <nick> · /fsq verify <nick> · /fsq trust <nick> · /fsq fallback <nick> · /fsq discard <nick> · /fsq key <#chan> [fsq:key|-del] · /fsq newkey <#chan> · /fsq mark on|off · /fsq status [nick]");
+                    Say("/fsq start <nick> · /fsq safety <nick> · /fsq emoji <nick> · /fsq verify <nick> · /fsq trust <nick> · /fsq fallback <nick> · /fsq discard <nick> · /fsq key <#chan> [fsq:key|-del] · /fsq newkey <#chan> · /fsq group <#chan> [off] · /fsq pq on|off · /fsq classic <nick> · /fsq send [-a] <nick> <file> · /fsq dcc · /fsq accept|reject|cancel <n> · /fsq dccfolder [path] · /fsq dccport [n] · /fsq mark on|off · /fsq status [nick|#chan]");
                     return;
             }
         }
+    }
+
+    private static bool Cancel(DccTransfer t)
+    {
+        t.Cancel();
+        return true;
     }
 
     /// <summary>The engine's view of one server connection.</summary>
@@ -344,8 +477,39 @@ public class Fish2Plugin : IPlugin
         public bool IsChannel(string target) => target.Length > 0 && (server.ChannelPrefix ?? "#&").IndexOf(target[0]) >= 0;
         // never from inside AdiIRC's data events: see the outbox
         public void SendRaw(string line) => plugin.Later(() => server.SendRaw(line));
-        public void Info(string target, string text) => plugin.Later(() => plugin.WindowFor(server, target)?.OutputText("\u000303Blowfish²\u000f " + text));
+        public void Info(string target, string text) => plugin.Later(() => plugin.WindowFor(server, target)?.OutputText(
+            text.StartsWith("Blowfish²", StringComparison.Ordinal) ? "\u000303Blowfish²\u000f" + text.Substring("Blowfish²".Length) : "\u000303Blowfish²\u000f " + text));
         public bool FishWouldEncrypt(string command, string target) => plugin._blowIni.WouldEncrypt(Network, command, target);
         public string PlainPrefix => plugin._blowIni.PlainPrefix;
+        public void ShowIncoming(string rawLine) => plugin.Later(() => server.SendFakeRaw(rawLine));
+        public string DownloadFolder => plugin.DccFolder;
+        public System.Net.IPAddress? DccAddress => plugin.DccAddressFor(server);
+        public int DccPort => int.TryParse(plugin._store.Get("dccport"), out var p) && p > 0 && p < 65536 ? p : 0;
+    }
+
+    /// <summary>Received files: /fsq dccfolder, else Downloads\Blowfish² DCC.</summary>
+    internal string DccFolder => _store.Get("dccfolder") is { Length: > 0 } f ? f
+        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "Blowfish² DCC");
+
+    /// <summary>The server's view of our address when AdiIRC knows it, else this computer's first network address.</summary>
+    internal System.Net.IPAddress? DccAddressFor(IServer server)
+    {
+        if (_store.Get("dccaddress") is { } fixedText && System.Net.IPAddress.TryParse(fixedText, out var fixedAddress))
+            return fixedAddress;
+        if (System.Net.IPAddress.TryParse(server.ExternalIp ?? "", out var external) && !System.Net.IPAddress.IsLoopback(external))
+            return external;
+        try
+        {
+            return System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
+                .Where(n => n.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up
+                    && n.NetworkInterfaceType != System.Net.NetworkInformation.NetworkInterfaceType.Loopback)
+                .SelectMany(n => n.GetIPProperties().UnicastAddresses)
+                .Select(a => a.Address)
+                .FirstOrDefault(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork);
+        }
+        catch (System.Net.NetworkInformation.NetworkInformationException)
+        {
+            return null;
+        }
     }
 }

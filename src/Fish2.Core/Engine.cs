@@ -22,6 +22,14 @@ public interface IEngineHost
     bool FishWouldEncrypt(string command, string target);
     /// <summary>FiSH 10's plain prefix ("+p " by default).</summary>
     string PlainPrefix { get; }
+    /// <summary>Shows a raw incoming line as if the server had sent it (a group line that waited for its key).</summary>
+    void ShowIncoming(string rawLine);
+    /// <summary>Where received DCC files go.</summary>
+    string DownloadFolder { get; }
+    /// <summary>The address to give others for DCC we listen on; null = none (passive offers only).</summary>
+    System.Net.IPAddress? DccAddress { get; }
+    /// <summary>The port to listen on for DCC (0 = any free port).</summary>
+    int DccPort { get; }
 }
 
 /// <summary>Where identities, pins, verifications and channel keys are kept.</summary>
@@ -33,8 +41,8 @@ public interface IEngineStore
 
 /// <summary>
 /// Blowfish² at the level of raw IRC lines: decrypts incoming "+FSQ" lines and answers handshakes; encrypts outgoing
-/// messages to nicks with a session and to channels with an "fsq:" key. Same rules as cpIRC (docs/FishSquared.md),
-/// without group channels and ML-KEM (classic handshakes, which the protocol allows).
+/// messages to nicks with a session and to channels with an "fsq:" key or in "fsq:group" mode. Same rules as cpIRC
+/// (docs/FishSquared.md), including ML-KEM-768 hybrid handshakes and group channels.
 /// </summary>
 public sealed partial class Engine
 {
@@ -63,7 +71,11 @@ public sealed partial class Engine
     {
         _h = host;
         _store = store;
+        Dcc = new DccTransfers(host, SendControl);
     }
+
+    /// <summary>Blowfish²-encrypted DCC file transfers with this connection's contacts.</summary>
+    public DccTransfers Dcc { get; }
 
     // ---------------- names and storage ----------------
 
@@ -170,9 +182,64 @@ public sealed partial class Engine
         }
         if (HandshakeInProgress(nick))
             return;
-        _handshakes[Fold(nick)] = Handshake.Start(Identity, out var init);
+        _handshakes[Fold(nick)] = Handshake.Start(Identity, OfferPostQuantum, out var init, out var pq);
+        foreach (var piece in pq)
+            _h.SendRaw($"NOTICE {nick} :{piece}");
         _h.SendRaw($"NOTICE {nick} :{init}");
     }
+
+    // ---------------- post-quantum (ML-KEM-768 hybrid) ----------------
+
+    private readonly Dictionary<string, string?[]> _pqPieces = new();
+
+    /// <summary>ML-KEM is offered and accepted unless turned off (/fsq pq off).</summary>
+    public bool OfferPostQuantum => _store.Get("pq") != "off";
+
+    public void SetPostQuantum(bool on) => _store.Set("pq", on ? null : "off");
+
+    /// <summary>We had an ML-KEM session with this nick before: a classic handshake from them may be a downgrade.</summary>
+    public bool ExpectsPostQuantum(string nick) => _store.Get(Key("pq", nick)) == "1";
+
+    /// <summary>/fsq classic: accept classic handshakes from a nick again (they moved to a client without ML-KEM).</summary>
+    public void AllowClassic(string nick)
+    {
+        _store.Set(Key("pq", nick), null);
+        _handshakes.Remove(Fold(nick));
+        _h.Info(nick, $"Classic (non-ML-KEM) Blowfish² handshakes with {nick} are allowed again.");
+    }
+
+    private void CollectPiece(string nick, string[] parts)
+    {
+        if (parts.Length < 5 || parts[1] != "1")
+            return;
+        var slash = parts[3].IndexOf('/');
+        if (slash < 1 || !int.TryParse(parts[3].Substring(0, slash), out var i) || !int.TryParse(parts[3].Substring(slash + 1), out var n)
+            || n < 1 || n > 19 || i < 1 || i > n)
+            return;
+        var key = Fold(nick) + " " + parts[2];
+        if (!_pqPieces.TryGetValue(key, out var pieces) || pieces.Length != n)
+        {
+            if (_pqPieces.Count > 50)
+                _pqPieces.Clear();
+            _pqPieces[key] = pieces = new string?[n];
+        }
+        pieces[i - 1] = parts[4];
+    }
+
+    private byte[]? Assemble(string nick, string sid, int count)
+    {
+        var key = Fold(nick) + " " + sid;
+        if (count == 0 || !_pqPieces.TryGetValue(key, out var pieces))
+            return null;
+        _pqPieces.Remove(key);
+        if (pieces.Length != count || pieces.Any(p => p == null))
+            return null;
+        return Fsq.FromB64(string.Concat(pieces));
+    }
+
+    private void DowngradeWarning(string nick) =>
+        _h.Info(nick, $"{nick} answered without ML-KEM (post-quantum), although earlier Blowfish² sessions with {nick} used it. Someone may have stripped it, so no session was made. " +
+            $"If {nick} moved to a client without ML-KEM, allow it with /fsq classic {nick}.");
 
     private void HandleHello(string nick)
     {
@@ -195,7 +262,13 @@ public sealed partial class Engine
                         return; // both started: the designated initiator keeps its own
                     if (parts.Length >= 5 && Fsq.FromB64(parts[4]) is { Length: 65 } idA && !CheckPin(nick, idA))
                         return;
-                    var hs = Handshake.Respond(Identity, parts, out var resp);
+                    var ek = OfferPostQuantum && parts.Length >= 3 ? Assemble(nick, parts[2], Handshake.AnnouncedPieces(parts, 5)) : null;
+                    if (ek == null && OfferPostQuantum && ExpectsPostQuantum(nick))
+                    {
+                        DowngradeWarning(nick);
+                        return;
+                    }
+                    var hs = Handshake.Respond(Identity, parts, ek, out var resp, out var pq);
                     if (hs == null)
                     {
                         _h.Info(nick, $"Received a broken Blowfish² handshake from {nick}; ignored.");
@@ -203,6 +276,8 @@ public sealed partial class Engine
                     }
                     _handshakes[f] = hs;
                     _store.Set(Key("capable", nick), "1");
+                    foreach (var piece in pq)
+                        _h.SendRaw($"NOTICE {nick} :{piece}");
                     _h.SendRaw($"NOTICE {nick} :{resp}");
                     return;
                 }
@@ -213,14 +288,20 @@ public sealed partial class Engine
                     _handshakes.Remove(f);
                     if (parts.Length >= 5 && Fsq.FromB64(parts[4]) is { Length: 65 } idB && !CheckPin(nick, idB))
                         return;
-                    var session = hs.Complete(parts, out var fin);
+                    var ct = parts.Length >= 3 ? Assemble(nick, parts[2], Handshake.AnnouncedPieces(parts, 6)) : null;
+                    if (hs.OfferedPostQuantum && Handshake.AnnouncedPieces(parts, 6) == 0 && ExpectsPostQuantum(nick))
+                    {
+                        DowngradeWarning(nick);
+                        return;
+                    }
+                    var session = hs.Complete(parts, ct, out var fin);
                     if (session == null)
                     {
                         _h.Info(nick, $"The Blowfish² answer from {nick} did not verify; no session. Someone may be interfering.");
                         return;
                     }
-                    _h.SendRaw($"NOTICE {nick} :{fin}");
-                    Activate(nick, session);
+                    // the session is in place before FSQ_FIN goes out: the other side may answer at once
+                    Activate(nick, session, sendFirst: $"NOTICE {nick} :{fin}");
                     return;
                 }
             case "FSQ_FIN":
@@ -244,7 +325,9 @@ public sealed partial class Engine
                     current[0].Retired = true;
                 EnsureSession(nick);
                 return;
-            // FSQ_PQ (ML-KEM pieces): not supported here; the answer stays classic
+            case "FSQ_PQ":
+                CollectPiece(nick, parts);
+                return;
         }
     }
 
@@ -261,13 +344,15 @@ public sealed partial class Engine
         return false;
     }
 
-    private void Activate(string nick, Session session)
+    private void Activate(string nick, Session session, string? sendFirst = null)
     {
         var f = Fold(nick);
         bool renewal = ActiveSession(nick) != null;
         bool firstEver = Pin(nick) == null;
         if (firstEver)
             _store.Set(Key("pin", nick), Fsq.B64(session.PeerIdentity));
+        if (session.PostQuantum)
+            _store.Set(Key("pq", nick), "1"); // from now on a classic handshake with them is suspicious
         if (!_sessions.TryGetValue(f, out var list))
             _sessions[f] = list = new List<Session>();
         list.Insert(0, session);
@@ -276,13 +361,16 @@ public sealed partial class Engine
             list[list.Count - 1].Wipe();
             list.RemoveAt(list.Count - 1);
         }
+        if (sendFirst != null)
+            _h.SendRaw(sendFirst); // FSQ_FIN before anything sent with the new session
         SendHeld(nick);
+        ShareGroupKeysWith(nick, fresh: !renewal);
         if (renewal)
             return;
         var sn = SafetyNumber(nick);
         _h.Info(nick, firstEver
-            ? $"Blowfish² session with {nick} established (authenticated, forward secret). New contact; safety number: {sn}. Compare it with {nick} another way, then /fsq verify {nick}."
-            : $"Blowfish² session with {nick} established{(IsVerified(nick) ? " (safety number verified)" : $". Safety number: {sn} (not verified)")}.");
+            ? $"Blowfish² session with {nick} established (authenticated, forward secret{(session.PostQuantum ? ", post-quantum ML-KEM" : "")}). New contact; safety number: {sn}. Compare it with {nick} another way, then /fsq verify {nick}."
+            : $"Blowfish² session with {nick} established{(session.PostQuantum ? " (post-quantum)" : "")}{(IsVerified(nick) ? " (safety number verified)" : $". Safety number: {sn} (not verified)")}.");
     }
 
     private void Drop(string nick)
@@ -322,6 +410,8 @@ public sealed partial class Engine
         _parts.Clear();
         _fallback.Clear();
         _sas.Clear();
+        _pqPieces.Clear();
+        ResetGroups();
     }
 
     // ---------------- incoming lines ----------------
@@ -336,11 +426,19 @@ public sealed partial class Engine
                 Reset();
                 return raw;
             case "QUIT":
+                TrackMembers(line);
                 Drop(line.Nick);
                 _helloSent.Remove(Fold(line.Nick));
                 return raw;
             case "NICK":
                 Move(line.Nick, line.Param(0));
+                RenameMember(line.Nick, line.Param(0));
+                return raw;
+            case "353":
+            case "JOIN":
+            case "PART":
+            case "KICK":
+                TrackMembers(line);
                 return raw;
             case "PRIVMSG":
             case "NOTICE":
@@ -377,23 +475,23 @@ public sealed partial class Engine
             line.Params[line.Params.Count - 1] = mine;
             return line.ToString();
         }
-        var (shown, action, control) = Decrypt(from, _h.IsChannel(target) ? target : null, body);
+        var (shown, action, control) = Decrypt(line, from, _h.IsChannel(target) ? target : null, body);
         if (control)
             return null;
         line.Params[line.Params.Count - 1] = action ? "\u0001ACTION " + shown + "\u0001" : shown;
         return line.ToString();
     }
 
-    private (string Text, bool Action, bool Control) Decrypt(string from, string? channel, string body)
+    private (string Text, bool Action, bool Control) Decrypt(IrcLine line, string from, string? channel, string body)
     {
         var raw = Fsq.FromB64(body);
         if (raw == null)
             return (Failed(body, "not valid Blowfish²"), false, false);
         if (channel != null)
         {
-            if (raw.Length >= 2 && raw[1] == (byte)'G')
-                return (Failed(body, "Blowfish² group channels are not supported by this plugin yet"), false, false);
-            if (ChannelKey(channel) is not { } keyText)
+            if (Group.IsGroupMessage(raw))
+                return DecryptGroup(line, channel, body, raw);
+            if (ChannelKey(channel) is not { } keyText || keyText == Group.KeyText)
                 return (Failed(body, "no fsq: key for this channel (/fsq key " + channel + " fsq:...)"), false, false);
             var cp = Channel.Decrypt(Channel.DeriveKey(keyText, channel), channel, from, raw, out var counter);
             if (!cp.Ok)
@@ -459,17 +557,17 @@ public sealed partial class Engine
         {
             _h.Info(parts[1], $"{from} sent a new key for {parts[1]} through Blowfish². To use it: /fsq key {parts[1]} {parts[2]}");
         }
-        else if (parts[0] is "gkey" or "gkeyreq")
+        else if (parts.Length >= 2 && parts[0] is "gkey" or "gkeyreq")
         {
-            // group channels are not supported yet: the sender keeps the lines readable for cpIRC users only
+            HandleGroupControl(from, text);
         }
         else if (parts.Length == 3 && parts[0] is "sas1" or "sas2" or "sas3")
         {
             HandleEmojiControl(from, parts[0], parts[1], parts[2]);
         }
-        else if (parts[0] == "dcc")
+        else if (parts.Length == 3 && parts[0] == "dcc")
         {
-            _h.Info(from, $"{from} offered an encrypted DCC through Blowfish², which this plugin cannot do yet; ask them to turn it off (cpIRC: Settings › DCC).");
+            Dcc.Handle(from, parts[1], parts[2]);
         }
     }
 
@@ -536,9 +634,15 @@ public sealed partial class Engine
         byte flags = action ? Plain.FlagAction : (byte)0;
 
         Func<string, byte, string>? encryptWith = null;
+        int header = _h.IsChannel(target) ? Channel.HeaderSize : Session.HeaderSize;
         if (_h.IsChannel(target))
         {
-            if (ChannelKey(target) is { } keyText)
+            if (IsGroupChannel(target))
+            {
+                encryptWith = (t, fl) => EncryptGroup(target, t, fl);
+                header = Group.Overhead;
+            }
+            else if (ChannelKey(target) is { } keyText)
             {
                 var key = Channel.DeriveKey(keyText, target);
                 encryptWith = (t, fl) =>
@@ -568,7 +672,6 @@ public sealed partial class Engine
             return raw;
 
         // keep every encrypted line under 512 bytes including how others see our prefix
-        int header = _h.IsChannel(target) ? Channel.HeaderSize : Session.HeaderSize;
         int budget = 510 - (line.Command.Length + target.Length + 4) - (_h.MyNick.Length + 64) - PrefixFor(line.Command, target).Length;
         var pieces = SplitUtf8(plain, Math.Max(16, Fsq.MaxTextBytes(budget, header)));
         var lines = new List<string>();

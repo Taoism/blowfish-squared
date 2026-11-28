@@ -170,3 +170,65 @@ public sealed class Ephemeral
         return P256.Fixed32(agreement.CalculateAgreement(new ECPublicKeyParameters(q, P256.Domain)));
     }
 }
+
+/// <summary>ML-KEM-768 (FIPS 203) from BouncyCastle, for the post-quantum hybrid handshake (works on any Windows).</summary>
+public sealed class MlKem768
+{
+    private static readonly Org.BouncyCastle.Crypto.Parameters.MLKemParameters Params = Org.BouncyCastle.Crypto.Parameters.MLKemParameters.ml_kem_768;
+    public const int EncapsulationKeySize = 1184;
+    public const int CiphertextSize = 1088;
+
+    private Org.BouncyCastle.Crypto.Parameters.MLKemPrivateKeyParameters? _private;
+
+    private MlKem768(Org.BouncyCastle.Crypto.Parameters.MLKemPrivateKeyParameters priv, byte[] ek)
+    {
+        _private = priv;
+        EncapsulationKey = ek;
+    }
+
+    public byte[] EncapsulationKey { get; }
+
+    public static MlKem768 Generate()
+    {
+        var gen = new Org.BouncyCastle.Crypto.Generators.MLKemKeyPairGenerator();
+        gen.Init(new Org.BouncyCastle.Crypto.Parameters.MLKemKeyGenerationParameters(P256.Random, Params));
+        var pair = gen.GenerateKeyPair();
+        var pub = (Org.BouncyCastle.Crypto.Parameters.MLKemPublicKeyParameters)pair.Public;
+        return new MlKem768((Org.BouncyCastle.Crypto.Parameters.MLKemPrivateKeyParameters)pair.Private, pub.GetEncoded());
+    }
+
+    /// <summary>Encapsulates to someone's key: the ciphertext for them and the shared secret; null for a broken key.</summary>
+    public static (byte[] Ciphertext, byte[] Secret)? Encapsulate(byte[] encapsulationKey)
+    {
+        if (encapsulationKey.Length != EncapsulationKeySize)
+            return null;
+        try
+        {
+            var pub = Org.BouncyCastle.Crypto.Parameters.MLKemPublicKeyParameters.FromEncoding(Params, encapsulationKey);
+            var enc = new Org.BouncyCastle.Crypto.Kems.MLKemEncapsulator(Params);
+            enc.Init(new Org.BouncyCastle.Crypto.Parameters.ParametersWithRandom(pub, P256.Random));
+            var ct = new byte[enc.EncapsulationLength];
+            var secret = new byte[enc.SecretLength];
+            enc.Encapsulate(ct, 0, ct.Length, secret, 0, secret.Length);
+            return (ct, secret);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Org.BouncyCastle.Crypto.CryptoException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The shared secret for a ciphertext made for our key; null when it has the wrong size.</summary>
+    public byte[]? Decapsulate(byte[] ciphertext)
+    {
+        if (_private == null || ciphertext.Length != CiphertextSize)
+            return null;
+        var dec = new Org.BouncyCastle.Crypto.Kems.MLKemDecapsulator(Params);
+        dec.Init(_private);
+        var secret = new byte[dec.SecretLength];
+        dec.Decapsulate(ciphertext, 0, ciphertext.Length, secret, 0, secret.Length);
+        return secret;
+    }
+
+    public void Wipe() => _private = null;
+}
