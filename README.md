@@ -8,7 +8,7 @@ the authenticated successor to FiSH that cpIRC introduced. Compared with FiSH (B
 - Identities are pinned, and safety numbers or emoji let you check who you're talking to.
 - Handshakes add ML-KEM-768 (post-quantum) on top of P-256 when both sides can.
 
-The protocol is described in cpIRC's `docs/FishSquared.md`.
+The protocol is described in [docs/FishSquared.md](docs/FishSquared.md).
 
 The plugin works **next to FiSH 10** (mirc_fish_10), which stays in charge of normal FiSH keys and DH1080.
 
@@ -89,7 +89,8 @@ dotnet build src/AdiIrcFish2 -c Release     # needs ref\AdiIRCAPIv2.dll (from an
 dotnet test tests/Fish2.Tests                # interop with cpIRC's implementation (../cpIRC next to this folder)
 ```
 
-`tests/Fish2.Tests` runs the plugin's engine against a real cpIRC session in-process:
+`tests/Fish2.Tests` runs the plugin's engine against a real cpIRC session in-process. cpIRC's source is not public yet,
+so the tests only build with a cpIRC checkout in `../cpIRC`. They cover:
 
 - handshakes in both directions, classic and ML-KEM, and the refusal of a stripped ML-KEM offer
 - queries, actions and long lines
@@ -102,3 +103,7 @@ With `FISH2_TEST_ADIIRC=<nick>` and `FISH2_TEST_SERVER=host:port`, the live test
 plugin: `QueryWithAdiIrc`, and `GroupChannelAndDccWithAdiIrc` (post-quantum session, a group channel, a reconnect,
 an encrypted file; needs the test script `fish2live.ini` in that AdiIRC, and `FISH2_TEST_PAYLOAD` = the file it
 sends). `FISH2_TEST_NICK` chooses cpIRC's nick for the query test.
+
+## License
+
+MIT, see [LICENSE](LICENSE). BouncyCastle (ML-KEM) is under its own MIT license.
