@@ -15,5 +15,6 @@
       <Private>false</Private>
     </Reference>
     <Reference Include="System.Security" />
+    <Reference Include="System.Windows.Forms" />
   </ItemGroup>
 </Project>

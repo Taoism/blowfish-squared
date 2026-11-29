@@ -49,7 +49,10 @@ The AdiIRC plugin works **next to FiSH 10** (mirc_fish_10), which stays in charg
   - `/fsq safety <nick>` shows the safety number; `/fsq emoji <nick>` compares emoji live.
   - `/fsq verify <nick>` marks the contact as checked.
 
-`/fsq help` lists the commands.
+`/fsq help` lists the commands. The same things are in a **BLOWFiSH²** submenu, next to FiSH 10's *FiSH* one, when you
+right-click a query, a nick in the nick list, a channel or the server window. It shows the contact's or channel's state
+at the top (session, post-quantum, verified; shared key or group channel), and its *Settings* turn post-quantum
+handshakes, the ² mark and the DCC folder and port on or off.
 
 The green ² mark goes at the end of a decrypted line, so scripts still see the first word as `$1`; script events that
 match a whole line exactly (`on *:TEXT:!cmd:?:`) need a wildcard (`!cmd*`) or `/fsq mark off`.

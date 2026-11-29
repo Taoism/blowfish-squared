@@ -13,7 +13,7 @@ namespace AdiIrcFish2;
 /// other Blowfish² clients. Works next to FiSH 10: its own lines carry FiSH's plain prefix where FiSH 10 would
 /// otherwise encrypt them again.
 /// </summary>
-public class Fish2Plugin : IPlugin
+public partial class Fish2Plugin : IPlugin
 {
     public string PluginName => "Blowfish²";
     public string PluginDescription => "Blowfish² end-to-end encryption (authenticated, forward secret) next to FiSH 10";
@@ -76,6 +76,7 @@ public class Fish2Plugin : IPlugin
             _host.OnStringDataReceived += OnReceived;
             _host.OnStringDataSent += OnSent;
             _host.HookCommand("fsq", OnCommand);
+            _host.OnMenu += OnMenu;
             // held lines that wait too long, emoji comparisons without an answer, lines that went missing
             _tick = new System.Threading.Timer(_ => Tick(), null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
             _active = true;
@@ -142,6 +143,7 @@ public class Fish2Plugin : IPlugin
             _host.OnStringDataReceived -= OnReceived;
             _host.OnStringDataSent -= OnSent;
             _host.UnHookCommand("fsq");
+            _host.OnMenu -= OnMenu;
         }
         _outbox.CompleteAdding();
     }
