@@ -1,18 +1,29 @@
-# Blowfish² for AdiIRC
+# Blowfish² (Blowfish Squared)
 
-A plugin that lets [AdiIRC](https://adiirc.com) talk **Blowfish²** with cpIRC users and other Blowfish² clients. Blowfish² is
-the authenticated successor to FiSH that cpIRC introduced. Compared with FiSH (Blowfish):
+**Blowfish²** is end-to-end encryption for IRC, the authenticated successor to FiSH (Blowfish). It is meant for any
+IRC client, and it travels as ordinary IRC messages, so servers and bouncers need nothing new. Compared with FiSH:
 
 - Messages can't be changed, forged or replayed unnoticed (AES-256-GCM).
 - Every query message uses a new key (forward secrecy).
 - Identities are pinned, and safety numbers or emoji let you check who you're talking to.
 - Handshakes add ML-KEM-768 (post-quantum) on top of P-256 when both sides can.
+- Group channels: every member has their own signed key, so members cannot write as each other.
+- It works next to FiSH: FiSH clients ignore Blowfish² lines, and FiSH keys keep working.
 
-The protocol is described in [docs/FishSquared.md](docs/FishSquared.md).
+The protocol is open and described in [docs/FishSquared.md](docs/FishSquared.md), so any client can implement it.
 
-The plugin works **next to FiSH 10** (mirc_fish_10), which stays in charge of normal FiSH keys and DH1080.
+## Clients
 
-## What it does
+| Client | Support |
+|---|---|
+| [AdiIRC](https://adiirc.com) (Windows, and Linux under Wine) | plugin in this repository, see below |
+| cpIRC | built in |
+
+## Blowfish² for AdiIRC
+
+The AdiIRC plugin works **next to FiSH 10** (mirc_fish_10), which stays in charge of normal FiSH keys and DH1080.
+
+### What it does
 
 - **Queries:** when someone with Blowfish² is in a query with you, the plugin sets up a session automatically.
   - It starts after a FiSH DH1080 key exchange, or by hand with `/fsq start <nick>`.
@@ -43,7 +54,7 @@ The plugin works **next to FiSH 10** (mirc_fish_10), which stays in charge of no
 The green ² mark goes at the end of a decrypted line, so scripts still see the first word as `$1`; script events that
 match a whole line exactly (`on *:TEXT:!cmd:?:`) need a wildcard (`!cmd*`) or `/fsq mark off`.
 
-## How it gets along with FiSH 10
+### How it gets along with FiSH 10
 
 FiSH 10 hooks AdiIRC's network connection, below the plugin. For a nick or channel that also has a FiSH key in
 `blow.ini`, FiSH 10 would encrypt the plugin's Blowfish² lines a second time. The plugin therefore reads `blow.ini`:
@@ -56,7 +67,7 @@ and sends the Blowfish² line unchanged.
 
 Incoming `+OK` lines are still decrypted by FiSH 10; the plugin only handles `+FSQ` lines and Blowfish² handshakes.
 
-## Install
+### Install
 
 Run `Blowfish2-for-AdiIRC-<version>-setup.exe`:
 
@@ -73,6 +84,33 @@ nothing while that AdiIRC runs).
 By hand: copy `Fish2.dll`, `Fish2.Core.dll` and `BouncyCastle.Cryptography.dll` into AdiIRC's `Plugins` folder and
 load it with **File › Plugins › Load**. It needs .NET Framework 4.8, which comes with Windows 10 and 11.
 
+#### Linux (AdiIRC under Wine)
+
+AdiIRC runs on Linux under Wine with Microsoft's .NET Framework 4.8 in the prefix (`winetricks dotnet48`; Wine's own
+wine-mono cannot run AdiIRC). Install the package for your distribution:
+
+| Distribution | Package |
+|---|---|
+| Ubuntu, Debian, Mint | `sudo apt install ./blowfish2-adiirc_<version>_all.deb` |
+| Fedora | `sudo dnf install ./blowfish2-adiirc-<version>-1.noarch.rpm` |
+| Others | unpack `blowfish2-adiirc-<version>-linux.tar.gz` and use `./blowfish2-adiirc` from that folder (needs Python 3) |
+
+The package puts the plugin in `/usr/share/blowfish2-adiirc`. Then, as yourself and with AdiIRC closed:
+
+```
+blowfish2-adiirc list         # AdiIRC settings folders found, and whether Blowfish² is in them
+blowfish2-adiirc install      # copy the plugin into one and add it to its config.ini (asks which, if several)
+blowfish2-adiirc update       # after upgrading the package: the new version into every AdiIRC that has it
+blowfish2-adiirc uninstall    # remove it again; fish2.dat is kept
+```
+
+It looks in `$WINEPREFIX`, `~/.wine`, `~/.local/share/wineprefixes`, Bottles (also the Flatpak), Lutris,
+PlayOnLinux and CrossOver prefixes, and for portable copies (`AdiIRC.exe` with `config.ini` next to it) in those
+prefixes and in your home folder. Any other folder can be given: `blowfish2-adiirc install <folder with config.ini>`.
+`config.ini` is edited the same way as on Windows (encoding and every other line kept, a copy as
+`config.ini.before-blowfish2`). A BouncyCastle that another plugin put there is only replaced by a newer one, and is
+left in place on uninstall.
+
 The plugin keeps its identity, pins and channel keys in `fish2.dat` in AdiIRC's settings folder. The file is
 encrypted for your Windows account (DPAPI), so it only opens there. If it cannot be read (another computer or
 account, a reset Windows password), the plugin keeps it as `fish2.dat.unreadable-<date>`, starts a new one and says
@@ -81,10 +119,13 @@ so; your contacts are told your identity changed (they check it and `/fsq trust`
 If something goes wrong, `fish2.log` in the same folder has the start-up line and any errors. An empty file named
 `fish2-debug` there also logs every Blowfish² line.
 
-## Building and testing
+### Building and testing
 
 ```
-.\build.ps1                                  # tests, plugin, zip and installer in build\ (Inno Setup 6.4+)
+.\build.ps1                                  # tests, plugin, zip, installer and Linux packages in build\ (Inno Setup 6.4+)
+.\build.ps1 -SkipTests                       # the same without the tests (they need cpIRC's source)
+.\build.ps1 -TestLinux                       # also test the .deb/.rpm/tar.gz in Ubuntu, Debian and Fedora containers
+                                             # (the Linux packages are made in WSL with Docker; -SkipLinux leaves them out)
 dotnet build src/AdiIrcFish2 -c Release     # needs ref\AdiIRCAPIv2.dll (from an AdiIRC install)
 dotnet test tests/Fish2.Tests                # interop with cpIRC's implementation (../cpIRC next to this folder)
 ```

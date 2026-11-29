@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""Blowfish² for AdiIRC on Linux: installs the plugin into AdiIRC running under Wine.
+
+  blowfish2-adiirc list                  AdiIRC settings folders found (Wine prefixes, Bottles, Lutris, PlayOnLinux,
+                                         CrossOver, portable copies in your home folder)
+  blowfish2-adiirc install [FOLDER]      copy the plugin into FOLDER/Plugins and add it to FOLDER/config.ini
+  blowfish2-adiirc uninstall [FOLDER]    remove it again (fish2.dat, your identity and keys, is kept)
+  blowfish2-adiirc update                install the packaged version again wherever the plugin is installed
+
+FOLDER is AdiIRC's settings folder, the one with config.ini: next to AdiIRC.exe for a portable copy, else
+<prefix>/drive_c/users/<you>/AppData/Local/AdiIRC. Without FOLDER you are asked when there is more than one.
+AdiIRC must be closed while this runs: it rewrites config.ini when it closes.
+"""
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+
+_HERE = Path(__file__).resolve().parent
+# the packages put the plugin in /usr/share; the tar.gz keeps it next to this script
+SHARE = Path(os.environ.get("BLOWFISH2_SHARE") or (_HERE if (_HERE / "Fish2.dll").is_file() else "/usr/share/blowfish2-adiirc"))
+PLUGIN_FILES = ["Fish2.dll", "Fish2.Core.dll", "BouncyCastle.Cryptography.dll"]
+PLUGIN_ENTRY = "Plugins\\Fish2.dll"
+MARKER_DIR = "Blowfish2"  # Plugins/Blowfish2: README, version, what we installed
+HOME = Path.home()
+
+
+def version():
+    try:
+        return (SHARE / "VERSION").read_text().strip()
+    except OSError:
+        return "?"
+
+
+# ---------------------------------------------------------------- finding AdiIRC
+
+def is_prefix(p: Path) -> bool:
+    return (p / "drive_c").is_dir() and (p / "system.reg").is_file()
+
+
+def prefixes():
+    found = []
+    env = os.environ.get("WINEPREFIX")
+    if env:
+        found.append(Path(env).expanduser())
+    found.append(HOME / ".wine")
+    for pattern in [".local/share/wineprefixes/*", ".local/share/bottles/bottles/*",
+                    ".var/app/com.usebottles.bottles/data/bottles/bottles/*", ".PlayOnLinux/wineprefix/*",
+                    ".cxoffice/*", "Games/*", "Games/*/prefix", ".local/share/lutris/prefixes/*"]:
+        found.extend(sorted(HOME.glob(pattern)))
+    result, seen = [], set()
+    for p in found:
+        try:
+            r = p.resolve()
+        except OSError:
+            continue
+        if r not in seen and is_prefix(r):
+            seen.add(r)
+            result.append(r)
+    return result
+
+
+def user_dirs(prefix: Path):
+    users = prefix / "drive_c" / "users"
+    if not users.is_dir():
+        return []
+    return [u for u in sorted(users.iterdir()) if u.is_dir() and u.name.lower() != "public"]
+
+
+def local_app_data(prefix: Path):
+    """AdiIRC's default settings folders in a prefix (%LOCALAPPDATA%\\AdiIRC, %APPDATA%\\AdiIRC)."""
+    out = []
+    for u in user_dirs(prefix):
+        for rel in ["AppData/Local/AdiIRC", "Local Settings/Application Data/AdiIRC",
+                    "AppData/Roaming/AdiIRC", "Application Data/AdiIRC"]:
+            out.append(u / rel)
+    return out
+
+
+def default_local(prefix: Path) -> Path:
+    for f in local_app_data(prefix):
+        if f.is_dir():
+            return f
+    us = user_dirs(prefix)
+    return (us[0] if us else prefix / "drive_c" / "users" / os.environ.get("USER", "user")) / "AppData/Local/AdiIRC"
+
+
+def walk_for_exe(root: Path, depth: int):
+    """Folders below root (up to depth levels) that hold AdiIRC.exe."""
+    if depth < 0 or not root.is_dir():
+        return
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return
+    if any(e.name.lower() == "adiirc.exe" and e.is_file() for e in entries):
+        yield root
+    for e in entries:
+        if e.is_dir() and not e.is_symlink() and not e.name.startswith(".") and e.name.lower() not in ("windows", "dosdevices"):
+            yield from walk_for_exe(e, depth - 1)
+
+
+def prefix_of(folder: Path):
+    for p in [folder, *folder.parents]:
+        if is_prefix(p):
+            return p
+    return None
+
+
+def settings_folder_for(exe_dir: Path) -> Path:
+    if (exe_dir / "config.ini").is_file():
+        return exe_dir
+    pre = prefix_of(exe_dir)
+    return default_local(pre) if pre else exe_dir
+
+
+def windows_to_unix(path: str, prefix: Path):
+    m = re.match(r"^([A-Za-z]):[\\/](.*)$", path)
+    if not m:
+        return Path(path) if path.startswith("/") else None
+    drive = prefix / "dosdevices" / (m.group(1).lower() + ":")
+    if not drive.exists():
+        drive = prefix / "drive_c" if m.group(1).lower() == "c" else Path("/")
+    return drive.joinpath(*re.split(r"[\\/]", m.group(2)))
+
+
+def running_folders():
+    """Settings folders of the AdiIRC copies that run now (Wine processes have AdiIRC.exe in their command line)."""
+    folders = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        exe = next((a.decode("utf-8", "replace") for a in args
+                    if re.split(r"[\\/]", a.decode("utf-8", "replace"))[-1].lower() == "adiirc.exe"), None)
+        if exe is None:
+            continue
+        envs = dict(e.decode("utf-8", "replace").split("=", 1) for e in env if b"=" in e)
+        prefix = Path(envs.get("WINEPREFIX", str(Path(envs.get("HOME", str(HOME))) / ".wine"))).expanduser()
+        unix = windows_to_unix(exe, prefix)
+        if unix is None:
+            folders.append(default_local(prefix))
+            continue
+        try:
+            folders.append(settings_folder_for(unix.parent.resolve()))
+        except OSError:
+            folders.append(default_local(prefix))
+    return [norm(f) for f in folders]
+
+
+def norm(p: Path) -> Path:
+    try:
+        return p.resolve()
+    except OSError:
+        return p.absolute()
+
+
+def find():
+    cands = []
+    for pre in prefixes():
+        cands.extend(local_app_data(pre))
+        drive = pre / "drive_c"
+        for sub in ["Program Files", "Program Files (x86)", "."]:
+            for d in walk_for_exe(drive / sub, 1 if sub == "." else 3):  # C:\AdiIRC, C:\Program Files\...\AdiIRC
+                cands.append(d)
+        for u in user_dirs(pre):
+            for sub in ["Desktop", "Downloads", "Documents"]:
+                cands.extend(walk_for_exe(u / sub, 2))
+    for top in sorted(HOME.iterdir()) if HOME.is_dir() else []:
+        if top.is_dir() and not top.name.startswith(".") and top.name != "Games":
+            cands.extend(walk_for_exe(top, 2))
+    running = running_folders()
+    result, seen = [], set()
+    for c in running + cands:
+        if not (c / "config.ini").is_file():
+            continue
+        n = norm(c)
+        if n in seen:
+            continue
+        seen.add(n)
+        result.append(n)
+    result.sort(key=lambda f: (f not in running, -(f / "config.ini").stat().st_mtime))
+    return result, running
+
+
+# ---------------------------------------------------------------- config.ini (same rules as SetupHelper on Windows)
+
+ENTRY = re.compile(r"^n(\d+)=(.*)$", re.IGNORECASE)
+
+
+def is_ours(value: str) -> bool:
+    v = value.strip().lower()
+    return v.endswith("fish2.dll") and not v.endswith("fish2.core.dll")
+
+
+def registered(path: Path) -> bool:
+    text = path.read_bytes().decode("utf-8", "replace")
+    in_plugins = False
+    for line in re.split(r"\r?\n", text.lstrip("﻿")):
+        t = line.strip()
+        if t.startswith("["):
+            in_plugins = t.lower() == "[plugins]"
+        elif in_plugins:
+            m = ENTRY.match(t)
+            if m and is_ours(m.group(2)):
+                return True
+    return False
+
+
+def change_config(path: Path, register: bool) -> bool:
+    """Adds or removes Plugins\\Fish2.dll in [Plugins]; the encoding, line endings and every other line stay as they were."""
+    data = path.read_bytes()
+    bom = data.startswith(b"\xef\xbb\xbf")
+    body = data[3:] if bom else data
+    try:
+        text, encoding = body.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        text, encoding = body.decode("cp1252", "replace"), "cp1252"  # an old ANSI file
+    eol = "\r\n" if "\r\n" in text else "\n"
+    final_eol = text.endswith("\n")
+    lines = text.split(eol)
+    if final_eol:
+        lines.pop()
+
+    start = next((i for i, l in enumerate(lines) if l.strip().lower() == "[plugins]"), -1)
+    end = -1 if start < 0 else next((i for i in range(start + 1, len(lines)) if lines[i].lstrip().startswith("[")), -1)
+    if end < 0:
+        end = len(lines)
+    entries = []
+    if start >= 0:
+        for i in range(start + 1, end):
+            m = ENTRY.match(lines[i].strip())
+            if m:
+                entries.append(m.group(2))
+    present = any(is_ours(e) for e in entries)
+    if register == present:
+        return False
+    if register:
+        entries.append(PLUGIN_ENTRY)
+    else:
+        entries = [e for e in entries if not is_ours(e)]
+
+    section = []
+    if start >= 0:
+        section = [lines[i] for i in range(start + 1, end) if not ENTRY.match(lines[i].strip()) and lines[i].strip()]
+    section = [f"n{i}={e}" for i, e in enumerate(entries)] + section
+    if start >= 0:
+        blanks = 0
+        i = end - 1
+        while i > start and not lines[i].strip():
+            blanks += 1
+            i -= 1
+        lines[start + 1:end] = section + [""] * blanks
+    else:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append("[Plugins]")
+        lines.extend(section)
+
+    backup = path.with_name(path.name + ".before-blowfish2")
+    if not backup.exists():
+        shutil.copy2(path, backup)
+    out = eol.join(lines) + (eol if final_eol or start < 0 else "")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes((b"\xef\xbb\xbf" if bom else b"") + out.encode(encoding, "replace"))
+    os.replace(tmp, path)
+    return True
+
+
+# ---------------------------------------------------------------- commands
+
+def say(msg):
+    print(msg, flush=True)
+
+
+def fail(msg, code=1):
+    print("blowfish2-adiirc: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def installed_version(folder: Path):
+    try:
+        return (folder / "Plugins" / MARKER_DIR / "version").read_text().strip()
+    except OSError:
+        return None
+
+
+def describe(folder: Path, running):
+    bits = []
+    pre = prefix_of(folder)
+    bits.append(f"Wine prefix {pre}" if pre else "portable")
+    v = installed_version(folder)
+    if v or registered(folder / "config.ini"):
+        bits.append(f"Blowfish² {v or '(installed by hand)'}")
+    if folder in running:
+        bits.append("AdiIRC running")
+    return f"{folder}  ({', '.join(bits)})"
+
+
+def choose(folder_arg, purpose):
+    if folder_arg:
+        f = norm(Path(folder_arg).expanduser())
+        if not (f / "config.ini").is_file():
+            fail(f"there is no config.ini in {f}.\nGive AdiIRC's settings folder (start AdiIRC once so it creates config.ini).", 2)
+        return f, running_folders()
+    found, running = find()
+    if purpose == "uninstall":
+        found = [f for f in found if installed_version(f) or registered(f / "config.ini")]
+    if not found:
+        if purpose == "uninstall":
+            fail("Blowfish² is not installed in any AdiIRC found here.", 2)
+        fail("no AdiIRC settings folder found. Start AdiIRC once under Wine (so it creates config.ini), or give the\n"
+             "folder: blowfish2-adiirc install <folder with config.ini>", 2)
+    if len(found) == 1:
+        return found[0], running
+    if not sys.stdin.isatty():
+        fail("several AdiIRC settings folders; give one:\n  " + "\n  ".join(map(str, found)), 2)
+    say("AdiIRC settings folders:")
+    for i, f in enumerate(found, 1):
+        say(f"  {i}. {describe(f, running)}")
+    while True:
+        try:
+            a = input(f"Which one? [1-{len(found)}, Enter = 1] ").strip() or "1"
+        except EOFError:
+            sys.exit(1)
+        if a.isdigit() and 1 <= int(a) <= len(found):
+            return found[int(a) - 1], running
+
+
+def wait_closed(folder: Path, running):
+    while folder in running:
+        if not sys.stdin.isatty():
+            fail(f"AdiIRC is running with {folder}.\nClose it first: it rewrites config.ini when it closes.", 3)
+        try:
+            a = input("AdiIRC is running with these settings. Close it, then press Enter (or q to stop): ")
+        except EOFError:
+            sys.exit(3)
+        if a.strip().lower() == "q":
+            sys.exit(3)
+        running = running_folders()
+
+
+def file_version(path: Path):
+    """The file version of a Windows DLL (VS_FIXEDFILEINFO), (0, 0, 0, 0) when it has none."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return (0, 0, 0, 0)
+    i = data.find(b"\xbd\x04\xef\xfe")
+    if i < 0 or i + 16 > len(data):
+        return (0, 0, 0, 0)
+    ms = int.from_bytes(data[i + 8:i + 12], "little")
+    ls = int.from_bytes(data[i + 12:i + 16], "little")
+    return (ms >> 16, ms & 0xFFFF, ls >> 16, ls & 0xFFFF)
+
+
+def install(folder: Path, running, quiet=False):
+    wait_closed(folder, running)
+    missing = [f for f in PLUGIN_FILES if not (SHARE / f).is_file()]
+    if missing:
+        fail(f"the plugin files are missing from {SHARE}: {', '.join(missing)}", 4)
+    plugins = folder / "Plugins"
+    marker = plugins / MARKER_DIR
+    marker.mkdir(parents=True, exist_ok=True)
+    # BouncyCastle may be shared with other plugins: remember whether it was there before the first install
+    if not (marker / "bouncycastle-was-there").exists() and not (marker / "version").exists():
+        (marker / "bouncycastle-was-there").write_text(
+            "yes\n" if (plugins / "BouncyCastle.Cryptography.dll").exists() else "no\n")
+    for f in PLUGIN_FILES:
+        # a shared BouncyCastle is only replaced by a newer one (as the Windows setup does)
+        if f.startswith("BouncyCastle") and (plugins / f).exists() and file_version(plugins / f) >= file_version(SHARE / f):
+            continue
+        tmp = plugins / (f + ".new")
+        shutil.copyfile(SHARE / f, tmp)
+        os.replace(tmp, plugins / f)
+    for f in ["README.md", "LICENSE"]:
+        if (SHARE / f).is_file():
+            shutil.copyfile(SHARE / f, marker / f)
+    (marker / "version").write_text(version() + "\n")
+    changed = change_config(folder / "config.ini", True)
+    if not quiet:
+        say(f"Blowfish² {version()} installed in {folder}.")
+        if changed:
+            say("Start AdiIRC: the plugin loads with it (/fsq help lists the commands).")
+        else:
+            say("It was already in config.ini; the plugin files were replaced with this version.")
+
+
+def uninstall(folder: Path, running):
+    wait_closed(folder, running)
+    change_config(folder / "config.ini", False)
+    plugins = folder / "Plugins"
+    marker = plugins / MARKER_DIR
+    keep_bc = (marker / "bouncycastle-was-there").read_text().strip() == "yes" if (marker / "bouncycastle-was-there").exists() else False
+    for f in PLUGIN_FILES:
+        if f.startswith("BouncyCastle") and keep_bc:
+            continue
+        try:
+            (plugins / f).unlink()
+        except FileNotFoundError:
+            pass
+    shutil.rmtree(marker, ignore_errors=True)
+    say(f"Blowfish² removed from {folder}.")
+    if (folder / "fish2.dat").exists():
+        say("fish2.dat (your identity, contacts and channel keys) was kept.")
+
+
+def update():
+    found, running = find()
+    targets = [f for f in found if installed_version(f)]
+    if not targets:
+        say("Blowfish² is not installed in any AdiIRC found here; nothing to update.")
+        return
+    for f in targets:
+        if installed_version(f) == version():
+            say(f"{f}: already {version()}.")
+            continue
+        if f in running:
+            say(f"{f}: AdiIRC is running, skipped. Close it and run blowfish2-adiirc update again.")
+            continue
+        install(f, running, quiet=True)
+        say(f"{f}: updated to {version()}.")
+
+
+def main(argv):
+    if os.geteuid() == 0 and os.environ.get("BLOWFISH2_ALLOW_ROOT") != "1":
+        fail("run this as yourself, not as root: AdiIRC's Wine prefix is in your home folder.", 5)
+    cmd = argv[1] if len(argv) > 1 else "help"
+    arg = argv[2] if len(argv) > 2 else None
+    if cmd == "list":
+        found, running = find()
+        if not found:
+            say("No AdiIRC settings folder found (start AdiIRC once under Wine so it creates config.ini).")
+        for f in found:
+            say(describe(f, running))
+    elif cmd == "install":
+        install(*choose(arg, "install"))
+    elif cmd == "uninstall":
+        uninstall(*choose(arg, "uninstall"))
+    elif cmd == "update":
+        update()
+    elif cmd in ("version", "--version"):
+        say(version())
+    else:
+        say(__doc__.strip())
+        say(f"\nPackaged plugin version: {version()}")
+        return 0 if cmd in ("help", "--help", "-h") else 1
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:  # e.g. | head
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)
+    except OSError as e:
+        fail(str(e), 4)

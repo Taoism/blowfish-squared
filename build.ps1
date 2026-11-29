@@ -1,10 +1,15 @@
 # Builds the plugin (Release) and packs:
 #   build\Blowfish2-for-AdiIRC-<version>-setup.exe   installer: finds AdiIRC, copies the plugin, registers it in config.ini
 #   build\Fish2-<version>.zip                        the three DLLs for AdiIRC's Plugins folder + README (by hand)
-# Tests run first; -SkipTests leaves them out.
+#   buildlowfish2-adiirc_<version>_all.deb, -<version>-1.noarch.rpm, -<version>-linux.tar.gz
+#                                                    AdiIRC under Wine on Linux (made in WSL with Docker; -SkipLinux)
+# Tests run first; -SkipTests leaves them out. -TestLinux also tests the Linux packages in Ubuntu/Debian/Fedora containers.
 param(
     [string]$Iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$SkipLinux,
+    [switch]$TestLinux,
+    [string]$WslDistro = 'Ubuntu'
 )
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
@@ -33,3 +38,14 @@ Compress-Archive -Path "$stage\*" -DestinationPath $zip
 & $Iscc /Q "/DAppVersion=$version" "/DPluginDir=$out" "/DHelperDir=$PSScriptRoot\src\SetupHelper\bin\Release\net48" "/O$PSScriptRoot\build" installer\blowfish2-setup.iss
 if ($LASTEXITCODE -ne 0) { throw 'ISCC failed' }
 Get-Item $zip, (Join-Path $PSScriptRoot "build\Blowfish2-for-AdiIRC-$version-setup.exe") | Select-Object Name, Length
+
+# Linux packages (WSL: dpkg-deb, Docker for the rpm)
+if (-not $SkipLinux) {
+    $wslRoot = (wsl.exe -d $WslDistro -- wslpath -a ($PSScriptRoot -replace '\\', '/')).Trim()
+    wsl.exe -d $WslDistro --cd $wslRoot -- bash packaging/linux/package-linux.sh $version .
+    if ($LASTEXITCODE -ne 0) { throw 'Linux packaging failed' }
+    if ($TestLinux) {
+        wsl.exe -d $WslDistro --cd $wslRoot -- bash packaging/linux/test-packages.sh $version .
+        if ($LASTEXITCODE -ne 0) { throw 'Linux package tests failed' }
+    }
+}
