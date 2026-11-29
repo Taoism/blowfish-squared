@@ -18,7 +18,7 @@ public partial class Fish2Plugin : IPlugin
     public string PluginName => "Blowfish²";
     public string PluginDescription => "Blowfish² end-to-end encryption (authenticated, forward secret) next to FiSH 10";
     public string PluginAuthor => "Taoism";
-    public string PluginVersion => "0.2.0";
+    public string PluginVersion => "0.2.1";
     public string PluginEmail => "";
 
     private IPluginHost _host = null!;
